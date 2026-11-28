@@ -383,7 +383,8 @@ export async function resolveTrackMetadata(title, artist, explicitScUrl = "", mo
     ]);
 
     const next = { ...(trackMetaCache.get(key) || {}), ...cached };
-    if (canQuerySc) {\n      next.scChecked = true;
+    if (canQuerySc) {
+      next.scChecked = true;
       if (scRes?.scUrl) next.scUrl = scRes.scUrl;
       if (scRes?.artworkUrl && !next.artworkUrl) next.artworkUrl = scRes.artworkUrl;
     }
