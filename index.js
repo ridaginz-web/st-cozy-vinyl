@@ -11,7 +11,7 @@ import {
 
 (() => {
   const EXT_NAME = "st-cozy-vinyl";
-  const EXT_VERSION = "1.1.2";
+  const EXT_VERSION = "1.1.3";
   const PROMPT_KEY = "cozy_vinyl_prompt";
   const META_CACHE_KEY = "st_cozy_vinyl_meta_v3";
   const DEFAULT_PROMPT = `At the very end of every response, include a soundtrack widget matching the actual mood, atmosphere, emotional intensity, and context of the current scene. Use this exact format:
@@ -2494,6 +2494,29 @@ MUSIC SELECTION RULES:
     if (!es || !et) return;
 
     hooksRegistered = true;
+
+    // Check the final assembled generation data, not merely the extension prompt registry.
+    if (et.GENERATE_AFTER_DATA) {
+      es.on(et.GENERATE_AFTER_DATA, (data) => {
+        const status = document.getElementById("st_vinyl_prompt_status");
+        if (!status) return;
+        let serialized = "";
+        try {
+          serialized = JSON.stringify(data);
+        } catch {
+          status.textContent = "Промпт зарегистрирован; не удалось проверить собранный запрос";
+          status.dataset.state = "error";
+          return;
+        }
+        if (serialized.includes("[CV_PROMPT_TEST_7K]")) {
+          status.textContent = "Проверка пройдена: промпт попал в собранный запрос";
+          status.dataset.state = "ok";
+        } else {
+          status.textContent = "Промпт зарегистрирован, но в собранном запросе маркер не найден";
+          status.dataset.state = "error";
+        }
+      });
+    }
 
     const triggerScan = (forceRefresh = false) => {
       if (forceRefresh) {
