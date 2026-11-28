@@ -11,7 +11,7 @@ import {
 
 (() => {
   const EXT_NAME = "st-cozy-vinyl";
-  const EXT_VERSION = "1.1.4";
+  const EXT_VERSION = "1.1.5";
   const PROMPT_KEY = "cozy_vinyl_prompt";
   const META_CACHE_KEY = "st_cozy_vinyl_meta_v3";
   const DEFAULT_PROMPT = `At the very end of every response, include a soundtrack widget matching the actual mood, atmosphere, emotional intensity, and context of the current scene. Use this exact format:
@@ -32,7 +32,7 @@ MUSIC SELECTION RULES:
 - Every reroll/swipe is a fresh attempt: choose the soundtrack again for the newly generated version, based on that version's scene and emotional details.
 - Never copy, preserve, or reuse the [vinyl: ...] choice from the previous swipe just because it appeared earlier in the conversation. Treat the previous swipe's soundtrack as unavailable for this new attempt.
 - If the current swipe has a different mood, setting, pacing, or emotional subtext, make a correspondingly different musical choice. Avoid repeating the immediately previous track and, when possible, its artist too.
-- TEMPORARY DIAGNOSTIC: append the exact marker [CV_PROMPT_TEST_7K] on a separate final line after the vinyl widget.`;
+`;
 
   const MUSIC_SOURCES = ["hybrid", "soundcloud", "itunes", "synth"];
 
@@ -2503,7 +2503,7 @@ MUSIC SELECTION RULES:
         const status = document.getElementById("st_vinyl_prompt_status");
         const { enabled, pluginEnabled } = getSettings();
         const active = pluginEnabled !== false && enabled;
-        const marker = "[CV_PROMPT_TEST_7K]";
+        const marker = "At the very end of every response, include a soundtrack widget matching the actual mood";
         const hasMarker = (value) => {
           if (typeof value === "string") return value.includes(marker);
           if (Array.isArray(value)) {
