@@ -1749,7 +1749,8 @@ import {
     if (!/\[vinyl:/i.test(fullText)) return false;
 
     const textNodes = [];
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {\n      acceptNode(node) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
         const p = node.parentElement;
         if (!p || p.closest(SKIP_TEXT_PARENT_SELECTOR)) return NodeFilter.FILTER_REJECT;
         if (!/\[vinyl:/i.test(node.nodeValue || "")) return NodeFilter.FILTER_SKIP;
