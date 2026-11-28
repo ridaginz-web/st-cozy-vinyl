@@ -107,6 +107,11 @@
   100% { transform: scale(1); }
 }
 
+@keyframes stLedPulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.92); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+
 /* Полное скрытие карточек в чате при выключенном расширении */
 body.st-vinyl-disabled #chat .st-vinyl-card,
 body.st-vinyl-disabled #chat .st-vinyl-auto-mount {
@@ -442,6 +447,46 @@ body.st-vinyl-theme-neon .st-vinyl-card {
   line-height: 1;
   color: rgba(255, 255, 255, 0.85);
   pointer-events: none;
+  z-index: 2;
+}
+
+.st-vinyl-card.has-art:not(.is-art-hidden) .st-vinyl-disc::before,
+body.st-vinyl-hide-artwork .st-vinyl-art {
+  display: none !important;
+}
+
+/* Круглая обложка трека на центральном яблоке пластинки */
+.st-vinyl-art {
+  display: none;
+  position: absolute;
+  inset: 26%;
+  border-radius: 50%;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  box-shadow:
+    0 0 0 1.5px rgba(20, 18, 16, 0.85),
+    inset 0 0 4px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.st-vinyl-card.has-art .st-vinyl-art {
+  display: block;
+}
+
+/* Центральное отверстие шпинделя поверх обложки */
+.st-vinyl-art::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 5px;
+  height: 5px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: #1f1b18;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45);
 }
 
 /* Неподвижный реалистичный световой блик поверх крутящегося диска */
@@ -523,6 +568,12 @@ body.st-vinyl-theme-neon .st-vinyl-card {
 .st-vinyl-card.is-playing .st-vinyl-led {
   background: var(--v-accent);
   box-shadow: 0 0 6px var(--v-accent-glow);
+}
+
+.st-vinyl-card.is-loading .st-vinyl-led {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.9);
+  animation: stLedPulse 0.9s ease-in-out infinite;
 }
 
 .st-vinyl-card.is-audio-on .st-vinyl-led {
@@ -756,9 +807,10 @@ body.st-vinyl-hide-mascot .st-vinyl-cup {
   transform: scale(0.94);
 }
 
-/* ❤️ Кнопка сохранения в коллекцию, компактный режим и кнопка выключения ⏻ */
+/* ❤️ Кнопка сохранения в коллекцию, компактный режим и ссылка на SoundCloud ☁ */
 .st-vinyl-fav-btn,
 .st-vinyl-mini-btn,
+.st-vinyl-link-btn,
 .st-vinyl-power-btn {
   display: inline-flex;
   align-items: center;
@@ -776,6 +828,7 @@ body.st-vinyl-hide-mascot .st-vinyl-cup {
   transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease, border-color 0.18s ease;
 }
 
+.st-vinyl-link-btn svg,
 .st-vinyl-power-btn svg {
   width: 10px;
   height: 10px;
@@ -786,6 +839,18 @@ body.st-vinyl-hide-mascot .st-vinyl-cup {
 .st-vinyl-fav-btn:hover,
 .st-vinyl-mini-btn:hover {
   color: var(--v-text);
+}
+
+.st-vinyl-link-btn:hover,
+.st-vinyl-link-btn:active {
+  color: #ff7700;
+  border-color: rgba(255, 119, 0, 0.55);
+  background: rgba(255, 119, 0, 0.14);
+  transform: scale(1.06);
+}
+
+.st-vinyl-link-btn.has-sc {
+  color: #ff7700;
 }
 
 .st-vinyl-power-btn:hover,
@@ -897,6 +962,11 @@ body.st-vinyl-hide-mascot .st-vinyl-cup {
 .st-vinyl-card.is-compact .st-vinyl-sheen {
   width: 38px;
   height: 38px;
+}
+
+.st-vinyl-card.is-compact .st-vinyl-art::after {
+  width: 3.5px;
+  height: 3.5px;
 }
 
 .st-vinyl-card.is-compact .st-vinyl-arm,
