@@ -2453,6 +2453,10 @@
               <option value="synth" ${s.musicSource === "synth" ? "selected" : ""}>🎹 Только уютные звуки атмосферы (без песен)</option>
             </select>
           </div>
+          <div style="margin-top:10px;">
+            <button type="button" id="st_vinyl_sc_diag" class="menu_button" style="width:100%;">🔎 Проверить ответ SoundCloud</button>
+            <pre id="st_vinyl_sc_diag_result" style="display:none;white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;margin-top:8px;padding:8px;border-radius:8px;background:rgba(0,0,0,.12);font-size:11px;"></pre>
+          </div>
           <div style="margin-top:8px;">
             <label for="st_vinyl_volume">Громкость звука: <span id="st_vinyl_vol_label">${Math.round(volInit * 100)}%</span></label>
             <input type="range" id="st_vinyl_volume" min="0.05" max="1" step="0.05" value="${volInit}" style="width:100%;">
@@ -2574,6 +2578,42 @@
         void startVinylSound(resolveCardSound(card), card);
       }
     });
+    document.getElementById("st_vinyl_sc_diag")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const out = document.getElementById("st_vinyl_sc_diag_result");
+      if (!out) return;
+      btn.disabled = true;
+      out.style.display = "block";
+      out.textContent = "Проверяю ответ прокси SoundCloud…";
+      try {
+        const targetUrl = "https://soundcloud.com/search/sounds?q=" + encodeURIComponent("Apocalypse Cigarettes After Sex");
+        const proxyUrl = "/proxy/" + encodeURIComponent(targetUrl);
+        const res = await fetchWithTimeout(proxyUrl, {
+          method: "GET",
+          headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" }
+        }, 8000);
+        const html = await res.text();
+        const rawTitle = (html.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i) || [])[1] || "не найден";
+        const pageTitle = rawTitle.replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\\s+/g, " ").trim();
+        const checks = ["captcha", "cloudflare", "consent", "search", "soundcloud", "access denied", "robot"];
+        const found = checks.filter(word => html.toLowerCase().includes(word));
+        const start = html.slice(0, 300).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        out.textContent = [
+          "HTTP: " + res.status + " " + res.statusText,
+          "Content-Type: " + (res.headers.get("content-type") || "не указан"),
+          "Размер: " + html.length + " символов",
+          "Заголовок страницы: " + pageTitle,
+          "Найденные маркеры: " + (found.length ? found.join(", ") : "нет"),
+          "Первые 300 символов ответа:",
+          start
+        ].join("\\n");
+      } catch (err) {
+        out.textContent = "Ошибка проверки: " + (err?.message || String(err));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     document.getElementById("st_vinyl_volume")?.addEventListener("input", (e) => {
       const cur = getSettings();
       const val = parseFloat(e.target.value);
