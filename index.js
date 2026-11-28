@@ -1,7 +1,7 @@
 (() => {
   const EXT_NAME = "st-cozy-vinyl";
   const PROMPT_KEY = "cozy_vinyl_prompt";
-  const META_CACHE_KEY = "st_cozy_vinyl_meta_v1";
+  const META_CACHE_KEY = "st_cozy_vinyl_meta_v2";
   const DEFAULT_PROMPT = `At the very end of every response, include a soundtrack widget matching the current scene's mood using this exact format:\n[vinyl: Song Title | Artist | Emoji + Short Vibe | A short fitting lyric line or poetic description of the scene's atmosphere in Russian]`;
 
   const MUSIC_SOURCES = ["hybrid", "soundcloud", "itunes", "synth"];
@@ -566,8 +566,11 @@
       cached.scUrl = cleanExplicit;
     }
 
-    const needSc = !artworkOnly && (mode === "hybrid" || mode === "soundcloud") && !cached.scUrl && !cached.scChecked;
-    const needItunes = (artworkOnly ? !cached.artworkUrl && !cached.itChecked : ((mode === "hybrid" || mode === "itunes") && !cached.previewUrl && !cached.itChecked) || (!cached.artworkUrl && !cached.itChecked));
+    const scCoolingDown = Date.now() < scBlockedUntil;
+    const needSc = !artworkOnly && !scCoolingDown && (mode === "hybrid" || mode === "soundcloud") && !cached.scUrl && !cached.scChecked;
+    const needItunes = (artworkOnly
+      ? !cached.artworkUrl && !cached.itChecked
+      : ((mode === "hybrid" || mode === "itunes") && !cached.previewUrl && !cached.itChecked) || (!cached.artworkUrl && !cached.itChecked));
 
     if (!needSc && !needItunes) {
       if (cleanExplicit) {
@@ -583,26 +586,36 @@
     }
 
     const job = (async () => {
+      // Сначала быстро проверяем доступность SDK SoundCloud (≤2.2с), чтобы без VPN не висеть на /proxy/
+      let canQuerySc = needSc;
+      if (canQuerySc) {
+        try {
+          await loadSoundCloudSdk();
+        } catch {
+          canQuerySc = false;
+        }
+      }
+
       const tasks = [
-        needSc ? searchSoundCloudTrack(title, artist) : Promise.resolve(null),
+        canQuerySc ? searchSoundCloudTrack(title, artist) : Promise.resolve(null),
         needItunes ? searchItunesTrack(title, artist) : Promise.resolve(null)
       ];
       const [scRes, itRes] = await Promise.all(tasks);
 
       const next = { ...(trackMetaCache.get(key) || {}), ...cached };
-      if (needSc) {
+      if (canQuerySc) {
         next.scChecked = true;
         if (scRes?.scUrl) next.scUrl = scRes.scUrl;
         if (scRes?.artworkUrl && !next.artworkUrl) next.artworkUrl = scRes.artworkUrl;
       }
-      if (needItunes) {
+      if (needItunes && itRes) {
         next.itChecked = true;
-        if (itRes?.previewUrl) next.previewUrl = itRes.previewUrl;
-        if (itRes?.artworkUrl) next.artworkUrl = itRes.artworkUrl;
+        if (itRes.previewUrl) next.previewUrl = itRes.previewUrl;
+        if (itRes.artworkUrl) next.artworkUrl = itRes.artworkUrl;
       }
-      if (cleanExplicit && !next.artworkUrl) {
+      if (cleanExplicit && !next.artworkUrl && Date.now() >= scBlockedUntil) {
         try {
-          const oeRes = await fetchWithTimeout(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(cleanExplicit)}`, {}, 2500);
+          const oeRes = await fetchWithTimeout(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(cleanExplicit)}`, {}, 2200);
           if (oeRes.ok) {
             const oe = await oeRes.json();
             if (oe?.thumbnail_url) next.artworkUrl = upgradeArtworkUrl(oe.thumbnail_url);
@@ -760,9 +773,13 @@
     return Math.max(0.05, Math.min(1, raw));
   }
 
+  function getTrackGainValue() {
+    return Math.min(1.35, getVolume01() * 1.15);
+  }
+
   function getMasterVolume(layeredUnderMusic = false) {
     const v = getVolume01();
-    return layeredUnderMusic ? v * 0.36 : v * 1.42;
+    return layeredUnderMusic ? v * 0.20 : v * 1.42;
   }
 
   // 🐾 Мягкое мурчание котика при поглаживании (клике по котику)
@@ -962,6 +979,8 @@
   let scWidget = null;
   let scSdkPromise = null;
   let scBlockedUntil = 0;
+  let currentTrackGain = null;
+  const decodedPreviewCache = new Map();
 
   function stopAmbientOnly() {
     if (stopAmbientFn) {
@@ -977,6 +996,7 @@
       stopTrackFn();
       stopTrackFn = null;
     }
+    currentTrackGain = null;
   }
 
   function stopVinylSound(withSpinDown = false) {
@@ -1004,6 +1024,9 @@
     const vol = getVolume01();
     if (currentMasterGain) {
       currentMasterGain.gain.value = getMasterVolume(currentAmbientIsLayered);
+    }
+    if (currentTrackGain) {
+      currentTrackGain.gain.value = getTrackGainValue();
     }
     if (trackAudioEl && !trackAudioEl.paused && trackAudioEl.src !== SILENT_WAV_URI) {
       trackAudioEl.volume = Math.min(1, vol);
@@ -1364,13 +1387,17 @@
       script.src = "https://w.soundcloud.com/player/api.js";
       script.async = true;
 
-      const timer = setTimeout(() => {
+      const fail = (code) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         scSdkPromise = null;
-        scBlockedUntil = Date.now() + 90000;
-        reject(new Error("SC_TIMEOUT"));
-      }, 6000);
+        scBlockedUntil = Date.now() + 180000;
+        try { script.remove(); } catch (e) {}
+        reject(new Error(code));
+      };
+
+      const timer = setTimeout(() => fail("SC_TIMEOUT"), 2200);
 
       script.onload = () => {
         if (settled) return;
@@ -1380,19 +1407,12 @@
           resolve(window.SC);
         } else {
           scSdkPromise = null;
-          scBlockedUntil = Date.now() + 90000;
+          scBlockedUntil = Date.now() + 180000;
           reject(new Error("SC_NO_GLOBAL"));
         }
       };
 
-      script.onerror = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        scSdkPromise = null;
-        scBlockedUntil = Date.now() + 90000;
-        reject(new Error("SC_LOAD_ERR"));
-      };
+      script.onerror = () => fail("SC_LOAD_ERR");
 
       document.head.appendChild(script);
     });
@@ -1545,76 +1565,123 @@
     stopTrackOnly();
     if (!previewUrl) return false;
 
-    const el = ensureTrackAudioEl();
-    let fadeTimer = null;
+    const ctx = unlockAudioEngine();
 
-    const clearFade = () => {
-      if (fadeTimer) {
-        clearInterval(fadeTimer);
-        fadeTimer = null;
-      }
-    };
-
-    const fadeIn = () => {
-      clearFade();
-      const target = Math.min(1, getVolume01());
-      let step = 0;
-      el.volume = Math.min(target, 0.04);
-      fadeTimer = setInterval(() => {
-        if (token !== playbackToken || el.paused) {
-          clearFade();
-          return;
+    // 1. Нативное декодирование в Web Audio API: обходит Content-Type audio/x-m4p и истечение клик-жеста WebView
+    if (ctx && typeof ctx.decodeAudioData === "function") {
+      try {
+        if (ctx.state === "suspended" || ctx.state === "interrupted") {
+          try { await ctx.resume(); } catch (e) {}
         }
-        step++;
-        const nextV = Math.min(target, (getVolume01() * step) / 8);
-        el.volume = Math.max(0.01, Math.min(1, nextV));
-        if (step >= 8) clearFade();
-      }, 45);
-    };
 
-    const onTimeUpdate = () => {
-      if (token !== playbackToken) return;
-      const dur = el.duration;
-      if (Number.isFinite(dur) && dur > 4 && el.currentTime >= dur - 0.85) {
-        const remain = Math.max(0, (dur - el.currentTime) / 0.85);
-        el.volume = Math.max(0.02, Math.min(1, getVolume01() * remain));
+        let audioBuf = decodedPreviewCache.get(previewUrl);
+        if (!audioBuf) {
+          const res = await fetchWithTimeout(previewUrl, { method: "GET" }, 8000);
+          if (!res.ok) throw new Error("PREVIEW_HTTP_" + res.status);
+          const rawBuf = await res.arrayBuffer();
+          if (token !== playbackToken) return true;
+          audioBuf = await ctx.decodeAudioData(rawBuf.slice(0));
+          if (decodedPreviewCache.size >= 6) {
+            const oldestKey = decodedPreviewCache.keys().next().value;
+            decodedPreviewCache.delete(oldestKey);
+          }
+          decodedPreviewCache.set(previewUrl, audioBuf);
+        }
+
+        if (token !== playbackToken) return true;
+
+        const trackMaster = ctx.createGain();
+        trackMaster.gain.value = getTrackGainValue();
+        trackMaster.connect(ctx.destination);
+        currentTrackGain = trackMaster;
+
+        let active = true;
+        const activeNodes = new Set();
+        let nextLoopTimer = null;
+
+        const scheduleIteration = (isFirst) => {
+          if (!active || token !== playbackToken) return;
+          const now = ctx.currentTime;
+          const dur = audioBuf.duration;
+          const fadeInDur = isFirst ? 0.45 : 1.15;
+          const fadeOutDur = Math.min(1.25, dur * 0.2);
+
+          const src = ctx.createBufferSource();
+          src.buffer = audioBuf;
+          const env = ctx.createGain();
+
+          env.gain.setValueAtTime(0.001, now);
+          env.gain.linearRampToValueAtTime(1.0, now + fadeInDur);
+          if (dur > fadeInDur + fadeOutDur + 0.2) {
+            env.gain.setValueAtTime(1.0, now + dur - fadeOutDur);
+            env.gain.linearRampToValueAtTime(0.001, now + dur);
+          }
+
+          src.connect(env);
+          env.connect(trackMaster);
+          const pair = { src, env };
+          activeNodes.add(pair);
+
+          src.onended = () => {
+            activeNodes.delete(pair);
+            try { src.disconnect(); env.disconnect(); } catch (e) {}
+          };
+
+          src.start(now);
+
+          const overlapMs = Math.max(800, Math.floor((dur - fadeOutDur * 0.85) * 1000));
+          nextLoopTimer = setTimeout(() => scheduleIteration(false), overlapMs);
+        };
+
+        stopTrackFn = () => {
+          active = false;
+          if (nextLoopTimer) {
+            clearTimeout(nextLoopTimer);
+            nextLoopTimer = null;
+          }
+          activeNodes.forEach(({ src, env }) => {
+            try { src.stop(); } catch (e) {}
+            try { src.disconnect(); env.disconnect(); } catch (e) {}
+          });
+          activeNodes.clear();
+          try { trackMaster.disconnect(); } catch (e) {}
+          if (currentTrackGain === trackMaster) currentTrackGain = null;
+        };
+
+        scheduleIteration(true);
+        isTrackLoading = false;
+        activeStatusText = "🎵 NOW PLAYING";
+        syncCardVisualState();
+        return true;
+      } catch (e) {
+        stopTrackOnly();
       }
-    };
+    }
 
+    // 2. Резервный HTML5 <audio>, если Web Audio недоступен
+    const el = ensureTrackAudioEl();
     const onEnded = () => {
       if (token !== playbackToken) return;
-      try {
-        el.currentTime = 0;
-        const p = el.play();
-        if (p && typeof p.then === "function") p.then(fadeIn).catch(() => {});
-        else fadeIn();
-      } catch (e) {}
+      try { el.currentTime = 0; void el.play(); } catch (e) {}
     };
-
-    el.addEventListener("timeupdate", onTimeUpdate);
     el.addEventListener("ended", onEnded);
 
     stopTrackFn = () => {
-      clearFade();
-      el.removeEventListener("timeupdate", onTimeUpdate);
       el.removeEventListener("ended", onEnded);
-      try {
-        el.pause();
-      } catch (e) {}
+      try { el.pause(); } catch (e) {}
     };
 
     try {
       el.src = previewUrl;
       el.currentTime = 0;
-      el.volume = Math.min(1, getVolume01() * 0.15);
+      el.volume = Math.min(1, getVolume01());
       await el.play();
       if (token !== playbackToken) {
         stopTrackOnly();
         return true;
       }
-      fadeIn();
       isTrackLoading = false;
-      activeStatusText = "🔊 NOW PLAYING";
+      activeStatusText = "🎵 NOW PLAYING";
       syncCardVisualState();
       return true;
     } catch {
@@ -2497,6 +2564,9 @@
     document.getElementById("st_vinyl_music_source")?.addEventListener("change", (e) => {
       const cur = getSettings();
       cur.musicSource = MUSIC_SOURCES.includes(e.target.value) ? e.target.value : "hybrid";
+      if (cur.musicSource === "soundcloud" || cur.musicSource === "hybrid") {
+        scBlockedUntil = 0;
+      }
       save();
       if (cur.musicSource !== "synth") void hydrateVisibleCardsArtwork();
       if (activeAudioCard) {
