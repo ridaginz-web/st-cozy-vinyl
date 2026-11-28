@@ -2391,7 +2391,7 @@ import {
 
     eventsToWatch.forEach((name) => {
       if (et[name]) {
-        es.on(et[name], triggerScan);
+        es.on(et[name], () => triggerScan());
       }
     });
 
