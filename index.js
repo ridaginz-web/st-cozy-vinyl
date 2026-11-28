@@ -2593,8 +2593,8 @@
           headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" }
         }, 8000);
         const html = await res.text();
-        const rawTitle = (html.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i) || [])[1] || "не найден";
-        const pageTitle = rawTitle.replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\\s+/g, " ").trim();
+        const rawTitle = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "не найден";
+        const pageTitle = rawTitle.replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, " ").trim();
         const checks = ["captcha", "cloudflare", "consent", "search", "soundcloud", "access denied", "robot"];
         const found = checks.filter(word => html.toLowerCase().includes(word));
         const start = html.slice(0, 300).replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -2606,7 +2606,7 @@
           "Найденные маркеры: " + (found.length ? found.join(", ") : "нет"),
           "Первые 300 символов ответа:",
           start
-        ].join("\\n");
+        ].join("\n");
       } catch (err) {
         out.textContent = "Ошибка проверки: " + (err?.message || String(err));
       } finally {
