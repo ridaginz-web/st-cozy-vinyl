@@ -2527,7 +2527,7 @@ MUSIC SELECTION RULES:
           if (Array.isArray(data.prompt)) {
             data.prompt.unshift({ role: "system", content: DEFAULT_PROMPT });
           } else if (typeof data.prompt === "string") {
-            data.prompt = `${DEFAULT_PROMPT}\\n\\n${data.prompt}`;
+            data.prompt = `${DEFAULT_PROMPT}\n\n${data.prompt}`;
           }
         }
 
