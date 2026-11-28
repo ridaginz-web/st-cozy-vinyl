@@ -72,7 +72,6 @@ import {
     "st-vinyl-theme-neon"
   ];
 
-  // Коллекция атмосферных пластинок и звуков под разные вайбы сцены
   const MOOD_TRACKS = [
     {
       re: /гроз|гром|молн|ливен|шторм|буря|storm|thunder/i,
@@ -238,7 +237,6 @@ import {
     document.body.classList.toggle("st-vinyl-hide-artwork", s.showArtwork === false);
     document.body.classList.toggle("st-vinyl-disabled", s.pluginEnabled === false);
 
-    // Обновляем иконку напитка в чашке под выбранную тему
     const drinkIcon = THEME_DRINKS[s.theme] || "☕";
     document.querySelectorAll(".st-vinyl-cup-icon").forEach(el => {
       el.textContent = drinkIcon;
@@ -369,9 +367,6 @@ import {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // 🔊 Гибридный аудио-движок (SoundCloud Widget + Track Preview + Web Audio)
-  // ---------------------------------------------------------------------------
   let audioCtx = null;
   let stopAmbientFn = null;
   let stopTrackFn = null;
@@ -465,7 +460,6 @@ import {
     return layeredUnderMusic ? v * 0.20 : v * 1.42;
   }
 
-  // 🐾 Мягкое мурчание котика при поглаживании (клике по котику)
   function playCatPurr() {
     const s = getSettings();
     if (!s.sound) return;
@@ -477,7 +471,6 @@ import {
     master.gain.value = Math.min(0.65, getMasterVolume() * 0.75);
     master.connect(ctx.destination);
 
-    // Бархатистое вибро-мурчание
     const carrier = ctx.createOscillator();
     const lfo = ctx.createOscillator();
     const lfoGain = ctx.createGain();
@@ -511,7 +504,6 @@ import {
     carrier.stop(now + 0.92);
     lfo.stop(now + 0.92);
 
-    // Нежный колокольчик-мяу поверх мурчания
     const meow = ctx.createOscillator();
     const meowGain = ctx.createGain();
     meow.type = "sine";
@@ -540,7 +532,6 @@ import {
     }, 980);
   }
 
-  // 🎚️ Винтажный звук плавной остановки моторчика пластинки при паузе
   function playVinylSpinDown() {
     const s = getSettings();
     if (!s.sound || !audioCtx) return;
@@ -718,7 +709,6 @@ import {
     }
   }
 
-  // Переиспользуемые буферы шума без утечки памяти и лагов главного потока
   const noiseBufferCache = new WeakMap();
 
   function getSharedNoiseBuffer(ctx, kind = "white") {
@@ -960,7 +950,6 @@ import {
       airGain.connect(masterGain);
       nightAir.start();
 
-      // Если поверх играет реальная песня — не мешаем ей синтезаторными нотами
       if (!layeredUnderMusic) {
         const chimeNotes = [329.63, 392.00, 493.88, 523.25, 659.25, 783.99, 987.77];
         const playChime = () => {
@@ -1249,7 +1238,6 @@ import {
 
     const ctx = unlockAudioEngine();
 
-    // 1. Нативное декодирование в Web Audio API: обходит Content-Type audio/x-m4p и истечение клик-жеста WebView
     if (ctx && typeof ctx.decodeAudioData === "function") {
       try {
         if (ctx.state === "suspended" || ctx.state === "interrupted") {
@@ -1340,7 +1328,6 @@ import {
       }
     }
 
-    // 2. Резервный HTML5 <audio>, если Web Audio недоступен
     const el = ensureTrackAudioEl();
     const onEnded = () => {
       if (token !== playbackToken) return;
@@ -1456,12 +1443,10 @@ import {
         m4aUrl = extra?.previewUrl || "";
       }
 
-      // Сначала пробуем универсальный MP3 (Deezer CDN, audio/mpeg — декодируется везде)
       if (mp3Url) {
         const okMp3 = await playPreviewStream(mp3Url, myToken);
         if (okMp3) return;
       }
-      // Резервный поток M4A (iTunes CDN)
       if (m4aUrl) {
         const okM4a = await playPreviewStream(m4aUrl, myToken);
         if (okM4a) return;
@@ -1561,7 +1546,6 @@ import {
     return { lyric: raw, scUrl: "" };
   }
 
-  // SVG уютного котика, иконка SoundCloud ☁ и иконка питания ⏻
   const CAT_SVG = `<svg viewBox="0 0 32 20" aria-hidden="true"><path class="st-cat-tail" d="M6 15 C2 14, 1 9, 4 7"/><g class="st-cat-body"><ellipse cx="15" cy="14" rx="8.5" ry="5"/><circle cx="23" cy="11" r="4.2"/><polygon points="20,8 21.2,3.5 23.8,7.2"/><polygon points="23.5,7.2 26.2,3.8 26.8,8.5"/></g></svg><span class="st-cat-zzz">zZz</span><span class="st-cat-heart">♥</span>`;
   const POWER_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>`;
   const CLOUD_SVG = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 19H9a5 5 0 0 1-.4-9.98A6.5 6.5 0 0 1 21 10.5c0 .19-.01.38-.03.56A4 4 0 0 1 17.5 19Z"/></svg>`;
@@ -1676,7 +1660,6 @@ import {
     renderFavoritesShelf();
   }
 
-  // Защита для TavernHelper (JS-Slash-Runner), iframe-рендеров, скриптов и интерактивной вёрстки
   const UNSAFE_SUBTREE_SELECTOR = "iframe, script, style, canvas, video, audio, object, embed, details, pre, code, textarea, .TH-render, [class*='TH-'], [id^='TH-']";
   const SKIP_TEXT_PARENT_SELECTOR = "script, style, pre, code, textarea, iframe, noscript, svg, button, select, option, .st-vinyl-card, .st-vinyl-auto-mount, .TH-render, [class*='TH-'], [id^='TH-'], [hidden]";
 
@@ -1716,7 +1699,6 @@ import {
     return { title, artist, vibe, lyric: lyric || "", sound: detectedSound, scUrl: scUrl || "" };
   }
 
-  // Безопасное скрытие сырого тега [vinyl: ...], если карточка смонтирована снаружи .mes_text
   function stripRawVinylTagsSafely(rootEl) {
     if (!rootEl) return;
     const leaves = Array.from(rootEl.querySelectorAll("p, span, em, i, strong, b, li, blockquote"));
@@ -1742,7 +1724,6 @@ import {
     }
   }
 
-  // Безопасная замена тега [vinyl: ...] без перезаписи .mes_text.innerHTML (не перезагружает iframe TavernHelper)
   function renderVinylInElement(el) {
     if (!el) return false;
     const fullText = el.textContent || "";
@@ -1966,7 +1947,6 @@ import {
     }
   }, { passive: true });
 
-  // Обработка кликов по SoundCloud ☁, котику, избранному, сворачиванию, вайбу и пластинке
   document.addEventListener("click", (e) => {
     const targetEl = getEventElement(e);
     const card = targetEl?.closest?.(".st-vinyl-card");
@@ -2054,7 +2034,6 @@ import {
     stopVinylSound(true);
   });
 
-  // Быстрый пункт включения/выключения в меню чата ✨ (#extensionsMenu)
   function mountWandMenuButton() {
     const menu = document.getElementById("extensionsMenu");
     if (!menu || document.getElementById("st_vinyl_wand_toggle")) return;
@@ -2107,7 +2086,6 @@ import {
     syncPowerControlsUi();
   }
 
-  // Панель настроек в меню Extensions
   function mountSettingsUi() {
     const container = document.getElementById("extensions_settings2") || document.getElementById("extensions_settings");
     if (!container) return;
@@ -2398,7 +2376,6 @@ import {
   setTimeout(initVinylExtension, 900);
   setTimeout(initVinylExtension, 2500);
 
-  // Нативная совместимость с TauriTavern
   const ttReady = window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__;
   if (ttReady && typeof ttReady.then === "function") {
     ttReady.then(() => setTimeout(initVinylExtension, 120)).catch(() => {});
