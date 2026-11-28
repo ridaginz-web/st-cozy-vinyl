@@ -1,7 +1,19 @@
+import {
+  getCachedTrackMeta,
+  isScCoolingDown,
+  setScCooldown,
+  makeFavKey,
+  isValidScTrackUrl,
+  normalizeScTrackUrl,
+  fetchWithTimeout,
+  resolveTrackMetadata as queryTrackMeta
+} from "./resolver.js";
+
 (() => {
   const EXT_NAME = "st-cozy-vinyl";
+  const EXT_VERSION = "1.1.2";
   const PROMPT_KEY = "cozy_vinyl_prompt";
-  const META_CACHE_KEY = "st_cozy_vinyl_meta_v2";
+  const META_CACHE_KEY = "st_cozy_vinyl_meta_v3";
   const DEFAULT_PROMPT = `At the very end of every response, include a soundtrack widget matching the current scene's mood using this exact format:\n[vinyl: Song Title | Artist | Emoji + Short Vibe | A short fitting lyric line or poetic description of the scene's atmosphere in Russian]`;
 
   const MUSIC_SOURCES = ["hybrid", "soundcloud", "itunes", "synth"];
@@ -210,10 +222,6 @@
     ctx?.saveSettingsDebounced?.();
   }
 
-  function makeFavKey(title = "", artist = "") {
-    return `${String(title).trim().toLowerCase()}|${String(artist).trim().toLowerCase()}`;
-  }
-
   function isTrackFavorited(title, artist) {
     const s = getSettings();
     const key = makeFavKey(title, artist);
@@ -275,259 +283,6 @@
     return card.dataset.sound || fromBadge || "lofi";
   }
 
-  // ---------------------------------------------------------------------------
-  // ☁️ Поиск реальных треков (SoundCloud + iTunes Preview) и кэш обложек
-  // ---------------------------------------------------------------------------
-  const trackMetaCache = new Map();
-  const inflightMetaMap = new Map();
-
-  try {
-    const rawSaved = localStorage.getItem(META_CACHE_KEY);
-    if (rawSaved) {
-      const parsed = JSON.parse(rawSaved);
-      if (parsed && typeof parsed === "object") {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (v && typeof v === "object") trackMetaCache.set(k, v);
-        }
-      }
-    }
-  } catch (e) {}
-
-  let metaPersistTimer = null;
-  function schedulePersistMetaCache() {
-    if (metaPersistTimer) clearTimeout(metaPersistTimer);
-    metaPersistTimer = setTimeout(() => {
-      try {
-        const entries = Array.from(trackMetaCache.entries()).slice(-150);
-        const obj = {};
-        for (const [k, v] of entries) obj[k] = v;
-        localStorage.setItem(META_CACHE_KEY, JSON.stringify(obj));
-      } catch (e) {}
-    }, 800);
-  }
-
-  function normMatch(str = "") {
-    return String(str)
-      .toLowerCase()
-      .replace(/\(.*?\)|\[.*?\]/g, " ")
-      .replace(/\b(feat\.?|ft\.?|prod\.?)\b.*$/gi, " ")
-      .replace(/[^\p{L}\p{N}]+/gu, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  function isValidScTrackUrl(url = "") {
-    try {
-      const u = new URL(url, "https://soundcloud.com");
-      if (!/^(www\.|m\.)?soundcloud\.com$/i.test(u.hostname)) return false;
-      const parts = u.pathname.split("/").filter(Boolean);
-      if (parts.length !== 2) return false;
-      const reserved1 = new Set(["search", "discover", "stream", "upload", "you", "pages", "settings", "pro", "go", "messages", "notifications", "charts"]);
-      const reserved2 = new Set(["sets", "likes", "reposts", "tracks", "albums", "followers", "following", "popular-tracks", "spotlight", "comments"]);
-      if (reserved1.has(parts[0].toLowerCase()) || reserved2.has(parts[1].toLowerCase())) return false;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function normalizeScTrackUrl(url = "") {
-    try {
-      const u = new URL(url, "https://soundcloud.com");
-      u.hostname = "soundcloud.com";
-      u.search = "";
-      u.hash = "";
-      return u.toString();
-    } catch {
-      return "";
-    }
-  }
-
-  function upgradeArtworkUrl(url = "") {
-    if (!url) return "";
-    return String(url)
-      .replace(/100x100bb/gi, "300x300bb")
-      .replace(/-large\.(jpg|jpeg|png)/i, "-t300x300.$1");
-  }
-
-  const UNWANTED_REMIX_RE = /\b(schranz|hardstyle|hardtekk|uptempo|frenchcore|bootleg|replikant|flip|mashup|megamix|8d|earrape|bass\s*boosted|nightcore|sped\s*up|karaoke|ringtone|instrumental\s*tribute|tribute\s*to)\b/i;
-
-  function scoreTrackCandidate(candTitle = "", candArtist = "", targetTitle = "", targetArtist = "", extraAdjust = 0) {
-    const ct = normMatch(candTitle);
-    const ca = normMatch(candArtist);
-    const tt = normMatch(targetTitle);
-    const ta = normMatch(targetArtist);
-    const rawCand = `${candTitle} ${candArtist}`;
-    const rawTarget = `${targetTitle} ${targetArtist}`;
-
-    if (!ct || !tt) return -100;
-    let score = extraAdjust;
-
-    if (ct === tt || ct === `${ta} ${tt}` || ct === `${tt} ${ta}`) {
-      score += 55;
-    } else if (ct.includes(tt)) {
-      score += 38;
-    } else {
-      const tWords = tt.split(" ").filter(w => w.length > 2);
-      const matchedWords = tWords.filter(w => ct.includes(w));
-      if (tWords.length > 0 && matchedWords.length >= Math.ceil(tWords.length * 0.7)) {
-        score += 22;
-      } else {
-        score -= 30;
-      }
-    }
-
-    if (ta) {
-      if (ca === ta || ca.includes(ta) || (ta.includes(ca) && ca.length > 2)) {
-        score += 36;
-      } else if (ct.includes(ta)) {
-        score += 26;
-      } else {
-        const aWords = ta.split(" ").filter(w => w.length > 2 && w !== "the");
-        if (aWords.length > 0 && aWords.some(w => ca.includes(w) || ct.includes(w))) {
-          score += 14;
-        }
-      }
-    }
-
-    if (UNWANTED_REMIX_RE.test(rawCand) && !UNWANTED_REMIX_RE.test(rawTarget)) {
-      score -= 55;
-    }
-    if (/\b(remix|edit|cover)\b/i.test(rawCand) && !/\b(remix|edit|cover)\b/i.test(rawTarget)) {
-      score -= 22;
-    }
-
-    return score;
-  }
-
-  async function fetchWithTimeout(url, options = {}, timeoutMs = 5500) {
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      return await fetch(url, { ...options, signal: ctrl.signal });
-    } finally {
-      clearTimeout(tid);
-    }
-  }
-
-  async function searchSoundCloudTrack(title, artist) {
-    const query = `${title} ${artist}`.trim();
-    if (!query) return null;
-
-    const targetUrl = `https://soundcloud.com/search/sounds?q=${encodeURIComponent(query)}`;
-    const proxyUrl = `/proxy/${encodeURIComponent(targetUrl)}`;
-
-    let html = "";
-    try {
-      const res = await fetchWithTimeout(proxyUrl, {
-        method: "GET",
-        headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" }
-      }, 6000);
-      if (!res.ok) return null;
-      html = await res.text();
-    } catch {
-      return null;
-    }
-
-    if (!html || html.length < 200) return null;
-    const candidates = [];
-
-    const hydMatch = html.match(/window\.__sc_hydration\s*=\s*(\[[\s\S]*?\]);\s*<\/script>/);
-    if (hydMatch) {
-      try {
-        const blocks = JSON.parse(hydMatch[1]);
-        for (const b of blocks) {
-          const items = Array.isArray(b?.data?.collection)
-            ? b.data.collection
-            : (Array.isArray(b?.data) ? b.data : []);
-          for (const it of items) {
-            if (!it || !it.permalink_url || !isValidScTrackUrl(it.permalink_url)) continue;
-            let adjust = 0;
-            if (it.policy === "BLOCK" || it.access === "blocked" || it.streamable === false) adjust -= 120;
-            if (it.policy === "SNIP" || it.access === "preview") adjust -= 32;
-            const dur = Number(it.full_duration || it.duration || 0);
-            if (dur >= 55000 && dur <= 660000) adjust += 12;
-            if (dur > 900000) adjust -= 35;
-
-            candidates.push({
-              scUrl: normalizeScTrackUrl(it.permalink_url),
-              artworkUrl: upgradeArtworkUrl(it.artwork_url || it.user?.avatar_url || ""),
-              policy: it.policy || "",
-              score: scoreTrackCandidate(it.title || "", it.user?.username || "", title, artist, adjust)
-            });
-          }
-        }
-      } catch {}
-    }
-
-    const noscriptRe = /<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>\s*<\/h2>/gi;
-    let m;
-    let rankIdx = 0;
-    while ((m = noscriptRe.exec(html)) !== null) {
-      const rawHref = m[1];
-      const fullUrl = normalizeScTrackUrl(rawHref.startsWith("http") ? rawHref : `https://soundcloud.com${rawHref}`);
-      if (!isValidScTrackUrl(fullUrl)) continue;
-      if (candidates.some(c => c.scUrl === fullUrl)) continue;
-
-      const linkTitle = cleanTagField(m[2]);
-      const slugArtist = fullUrl.split("/")[3]?.replace(/[-_]+/g, " ") || "";
-      const rankBonus = Math.max(0, 10 - rankIdx * 2);
-      rankIdx++;
-
-      candidates.push({
-        scUrl: fullUrl,
-        artworkUrl: "",
-        policy: "",
-        score: scoreTrackCandidate(linkTitle, slugArtist, title, artist, rankBonus)
-      });
-    }
-
-    if (candidates.length === 0) return null;
-    candidates.sort((a, b) => b.score - a.score);
-    const best = candidates[0];
-    if (!best || best.score < 12 || best.policy === "BLOCK") return null;
-
-    if (!best.artworkUrl) {
-      try {
-        const oeRes = await fetchWithTimeout(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(best.scUrl)}`, {}, 2500);
-        if (oeRes.ok) {
-          const oe = await oeRes.json();
-          if (oe?.thumbnail_url) best.artworkUrl = upgradeArtworkUrl(oe.thumbnail_url);
-        }
-      } catch {}
-    }
-
-    return best;
-  }
-
-  async function searchItunesTrack(title, artist) {
-    const query = `${title} ${artist}`.trim();
-    if (!query) return null;
-
-    try {
-      const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=6`;
-      const res = await fetchWithTimeout(url, { method: "GET" }, 5000);
-      if (!res.ok) return null;
-      const data = await res.json();
-      const results = Array.isArray(data?.results) ? data.results : [];
-      if (results.length === 0) return null;
-
-      const scored = results
-        .filter(r => r && r.previewUrl)
-        .map((r, idx) => ({
-          previewUrl: r.previewUrl,
-          artworkUrl: upgradeArtworkUrl(r.artworkUrl100 || r.artworkUrl60 || ""),
-          score: scoreTrackCandidate(r.trackName || "", r.artistName || "", title, artist, Math.max(0, 8 - idx * 2))
-        }))
-        .sort((a, b) => b.score - a.score);
-
-      if (scored.length === 0 || scored[0].score < 5) return null;
-      return scored[0];
-    } catch {
-      return null;
-    }
-  }
-
   function applyMetaToCardDom(card, meta) {
     if (!card || !meta) return;
     if (meta.scUrl) {
@@ -560,81 +315,9 @@
 
   async function resolveTrackMetadata(title, artist, explicitScUrl = "", mode = "hybrid", artworkOnly = false) {
     const key = makeFavKey(title, artist);
-    const cached = trackMetaCache.get(key) || {};
-    const cleanExplicit = explicitScUrl && isValidScTrackUrl(explicitScUrl) ? normalizeScTrackUrl(explicitScUrl) : "";
-    if (cleanExplicit && !cached.scUrl) {
-      cached.scUrl = cleanExplicit;
-    }
-
-    const scCoolingDown = Date.now() < scBlockedUntil;
-    const needSc = !artworkOnly && !scCoolingDown && (mode === "hybrid" || mode === "soundcloud") && !cached.scUrl && !cached.scChecked;
-    const needItunes = (artworkOnly
-      ? !cached.artworkUrl && !cached.itChecked
-      : ((mode === "hybrid" || mode === "itunes") && !cached.previewUrl && !cached.itChecked) || (!cached.artworkUrl && !cached.itChecked));
-
-    if (!needSc && !needItunes) {
-      if (cleanExplicit) {
-        trackMetaCache.set(key, cached);
-        schedulePersistMetaCache();
-      }
-      return cached;
-    }
-
-    const inflightKey = `${key}|${artworkOnly ? "art" : mode}`;
-    if (inflightMetaMap.has(inflightKey)) {
-      return inflightMetaMap.get(inflightKey);
-    }
-
-    const job = (async () => {
-      // Сначала быстро проверяем доступность SDK SoundCloud (≤2.2с), чтобы без VPN не висеть на /proxy/
-      let canQuerySc = needSc;
-      if (canQuerySc) {
-        try {
-          await loadSoundCloudSdk();
-        } catch {
-          canQuerySc = false;
-        }
-      }
-
-      const tasks = [
-        canQuerySc ? searchSoundCloudTrack(title, artist) : Promise.resolve(null),
-        needItunes ? searchItunesTrack(title, artist) : Promise.resolve(null)
-      ];
-      const [scRes, itRes] = await Promise.all(tasks);
-
-      const next = { ...(trackMetaCache.get(key) || {}), ...cached };
-      if (canQuerySc) {
-        next.scChecked = true;
-        if (scRes?.scUrl) next.scUrl = scRes.scUrl;
-        if (scRes?.artworkUrl && !next.artworkUrl) next.artworkUrl = scRes.artworkUrl;
-      }
-      if (needItunes && itRes) {
-        next.itChecked = true;
-        if (itRes.previewUrl) next.previewUrl = itRes.previewUrl;
-        if (itRes.artworkUrl) next.artworkUrl = itRes.artworkUrl;
-      }
-      if (cleanExplicit && !next.artworkUrl && Date.now() >= scBlockedUntil) {
-        try {
-          const oeRes = await fetchWithTimeout(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(cleanExplicit)}`, {}, 2200);
-          if (oeRes.ok) {
-            const oe = await oeRes.json();
-            if (oe?.thumbnail_url) next.artworkUrl = upgradeArtworkUrl(oe.thumbnail_url);
-          }
-        } catch {}
-      }
-
-      trackMetaCache.set(key, next);
-      schedulePersistMetaCache();
-      applyMetaAcrossDom(key, next);
-      return next;
-    })();
-
-    inflightMetaMap.set(inflightKey, job);
-    try {
-      return await job;
-    } finally {
-      inflightMetaMap.delete(inflightKey);
-    }
+    const meta = await queryTrackMeta(title, artist, explicitScUrl, mode, artworkOnly, loadSoundCloudSdk);
+    applyMetaAcrossDom(key, meta);
+    return meta;
   }
 
   let artHydrateBusy = false;
@@ -654,7 +337,7 @@
         const artist = card.dataset.artist || "";
         if (!title) continue;
         const key = makeFavKey(title, artist);
-        const cached = trackMetaCache.get(key);
+        const cached = getCachedTrackMeta(key);
         if (cached?.artworkUrl) {
           applyMetaToCardDom(card, cached);
           continue;
@@ -671,7 +354,7 @@
     const title = card?.dataset?.title || "";
     const artist = card?.dataset?.artist || "";
     const key = makeFavKey(title, artist);
-    const cachedSc = card?.dataset?.scUrl || trackMetaCache.get(key)?.scUrl || "";
+    const cachedSc = card?.dataset?.scUrl || getCachedTrackMeta(key)?.scUrl || "";
     const targetUrl = cachedSc && isValidScTrackUrl(cachedSc)
       ? cachedSc
       : `https://soundcloud.com/search/sounds?q=${encodeURIComponent(`${title} ${artist}`.trim())}`;
@@ -978,7 +661,6 @@
 
   let scWidget = null;
   let scSdkPromise = null;
-  let scBlockedUntil = 0;
   let currentTrackGain = null;
   const decodedPreviewCache = new Map();
 
@@ -1376,7 +1058,7 @@
     if (window.SC && window.SC.Widget) {
       return Promise.resolve(window.SC);
     }
-    if (Date.now() < scBlockedUntil) {
+    if (isScCoolingDown()) {
       return Promise.reject(new Error("SC_COOLDOWN"));
     }
     if (scSdkPromise) return scSdkPromise;
@@ -1392,7 +1074,7 @@
         settled = true;
         clearTimeout(timer);
         scSdkPromise = null;
-        scBlockedUntil = Date.now() + 180000;
+        setScCooldown(180000);
         try { script.remove(); } catch (e) {}
         reject(new Error(code));
       };
@@ -1407,7 +1089,7 @@
           resolve(window.SC);
         } else {
           scSdkPromise = null;
-          scBlockedUntil = Date.now() + 180000;
+          setScCooldown(180000);
           reject(new Error("SC_NO_GLOBAL"));
         }
       };
@@ -1764,15 +1446,29 @@
 
     const tryPreviewFallback = async () => {
       if (myToken !== playbackToken) return;
-      let previewUrl = meta?.previewUrl || "";
-      if (!previewUrl && musicSource === "hybrid") {
+      let mp3Url = (meta?.mp3Url && meta?.mp3Exp && Date.now() < meta.mp3Exp) ? meta.mp3Url : "";
+      let m4aUrl = meta?.previewUrl || "";
+
+      if (!mp3Url && !m4aUrl && musicSource === "hybrid") {
         const extra = await resolveTrackMetadata(title, artist, explicitScUrl, "itunes", false);
         if (myToken !== playbackToken) return;
-        previewUrl = extra?.previewUrl || "";
+        mp3Url = (extra?.mp3Url && extra?.mp3Exp && Date.now() < extra.mp3Exp) ? extra.mp3Url : "";
+        m4aUrl = extra?.previewUrl || "";
       }
-      if (previewUrl) {
-        const ok = await playPreviewStream(previewUrl, myToken);
-        if (ok) return;
+
+      // Сначала пробуем универсальный MP3 (Deezer CDN, audio/mpeg — декодируется везде)
+      if (mp3Url) {
+        const okMp3 = await playPreviewStream(mp3Url, myToken);
+        if (okMp3) return;
+      }
+      // Резервный поток M4A (iTunes CDN)
+      if (m4aUrl) {
+        const okM4a = await playPreviewStream(m4aUrl, myToken);
+        if (okM4a) return;
+      }
+
+      if (window.toastr?.info) {
+        window.toastr.info(`Трек «${title}» не найден в музыкальных каталогах — играет фоновая атмосфера 🎹`);
       }
       activateSynthFallback();
     };
@@ -1836,7 +1532,7 @@
   }
 
   function escapeHtml(str = "") {
-    return str.replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+    return str.replace(/[&<>\"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
   }
 
   function cleanTagField(str = "") {
@@ -1914,7 +1610,7 @@
     const fav = isTrackFavorited(cleanTitle, cleanArtist);
     const drinkIcon = THEME_DRINKS[s.theme] || "☕";
 
-    const cachedMeta = trackMetaCache.get(makeFavKey(cleanTitle, cleanArtist)) || {};
+    const cachedMeta = getCachedTrackMeta(makeFavKey(cleanTitle, cleanArtist)) || {};
     const resolvedScUrl = (explicitScUrl && isValidScTrackUrl(explicitScUrl) ? normalizeScTrackUrl(explicitScUrl) : "") || cachedMeta.scUrl || "";
     const rawArtUrl = cachedMeta.artworkUrl || "";
     const safeArtCss = rawArtUrl ? String(rawArtUrl).replace(/["'()\\]/g, "") : "";
@@ -2053,8 +1749,7 @@
     if (!/\[vinyl:/i.test(fullText)) return false;
 
     const textNodes = [];
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {\n      acceptNode(node) {
         const p = node.parentElement;
         if (!p || p.closest(SKIP_TEXT_PARENT_SELECTOR)) return NodeFilter.FILTER_REJECT;
         if (!/\[vinyl:/i.test(node.nodeValue || "")) return NodeFilter.FILTER_SKIP;
@@ -2429,7 +2124,7 @@
     const html = `
       <div id="st-vinyl-settings" class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-          <b>🎵 Cozy Vinyl Player</b>
+          <b>🎵 Cozy Vinyl Player <small style="opacity:0.6;font-weight:500;">v${EXT_VERSION}</small></b>
           <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -2452,10 +2147,6 @@
               <option value="itunes" ${s.musicSource === "itunes" ? "selected" : ""}>🎵 Студийное превью трека (без прокси и VPN)</option>
               <option value="synth" ${s.musicSource === "synth" ? "selected" : ""}>🎹 Только уютные звуки атмосферы (без песен)</option>
             </select>
-          </div>
-          <div style="margin-top:10px;">
-            <button type="button" id="st_vinyl_sc_diag" class="menu_button" style="width:100%;">🔎 Проверить ответ SoundCloud</button>
-            <pre id="st_vinyl_sc_diag_result" style="display:none;white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;margin-top:8px;padding:8px;border-radius:8px;background:rgba(0,0,0,.12);font-size:11px;"></pre>
           </div>
           <div style="margin-top:8px;">
             <label for="st_vinyl_volume">Громкость звука: <span id="st_vinyl_vol_label">${Math.round(volInit * 100)}%</span></label>
@@ -2569,7 +2260,7 @@
       const cur = getSettings();
       cur.musicSource = MUSIC_SOURCES.includes(e.target.value) ? e.target.value : "hybrid";
       if (cur.musicSource === "soundcloud" || cur.musicSource === "hybrid") {
-        scBlockedUntil = 0;
+        setScCooldown(0);
       }
       save();
       if (cur.musicSource !== "synth") void hydrateVisibleCardsArtwork();
@@ -2578,42 +2269,6 @@
         void startVinylSound(resolveCardSound(card), card);
       }
     });
-    document.getElementById("st_vinyl_sc_diag")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      const out = document.getElementById("st_vinyl_sc_diag_result");
-      if (!out) return;
-      btn.disabled = true;
-      out.style.display = "block";
-      out.textContent = "Проверяю ответ прокси SoundCloud…";
-      try {
-        const targetUrl = "https://soundcloud.com/search/sounds?q=" + encodeURIComponent("Apocalypse Cigarettes After Sex");
-        const proxyUrl = "/proxy/" + encodeURIComponent(targetUrl);
-        const res = await fetchWithTimeout(proxyUrl, {
-          method: "GET",
-          headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" }
-        }, 8000);
-        const html = await res.text();
-        const rawTitle = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "не найден";
-        const pageTitle = rawTitle.replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, " ").trim();
-        const checks = ["captcha", "cloudflare", "consent", "search", "soundcloud", "access denied", "robot"];
-        const found = checks.filter(word => html.toLowerCase().includes(word));
-        const start = html.slice(0, 300).replace(/</g, "&lt;").replace(/>/g, "&gt;");
-        out.textContent = [
-          "HTTP: " + res.status + " " + res.statusText,
-          "Content-Type: " + (res.headers.get("content-type") || "не указан"),
-          "Размер: " + html.length + " символов",
-          "Заголовок страницы: " + pageTitle,
-          "Найденные маркеры: " + (found.length ? found.join(", ") : "нет"),
-          "Первые 300 символов ответа:",
-          start
-        ].join("\n");
-      } catch (err) {
-        out.textContent = "Ошибка проверки: " + (err?.message || String(err));
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
     document.getElementById("st_vinyl_volume")?.addEventListener("input", (e) => {
       const cur = getSettings();
       const val = parseFloat(e.target.value);
