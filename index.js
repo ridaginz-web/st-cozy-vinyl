@@ -77,80 +77,125 @@ import {
 
   const MOOD_TRACKS = [
     {
+      re: /губ|объяти|нежн|сердц|люб|поцел|щек|румян|дыхани|коснул|ладон|тепл|kiss|love|heart|touch/i,
+      vibe: "🎹 Lo-Fi Нежность",
+      sound: "lofi",
+      tracks: [
+        ["Кухни", "Бонд с кнопкой"],
+        ["Medicine", "Daughter"],
+        ["Kataomoi", "Aimer"],
+        ["Mystery of Love", "Sufjan Stevens"],
+        ["Je te laisserai des mots", "Patrick Watson"],
+        ["Sweet", "Cigarettes After Sex"],
+        ["Like Real People Do", "Hozier"],
+        ["Best Part", "Daniel Caesar feat. H.E.R."]
+      ]
+    },
+    {
+      re: /взгляд|опасн|кров|злост|крик|битв|меч|страх|рык|сжал|тен|холод|fight|blood|danger|ярост|ненавист|предатель/i,
+      vibe: "⛈️ Гроза и буря",
+      sound: "storm",
+      tracks: [
+        ["The Hills", "The Weeknd"],
+        ["SPECIALZ", "King Gnu"],
+        ["505", "Arctic Monkeys"],
+        ["Way Down We Go", "KALEO"],
+        ["Bury a Friend", "Billie Eilish"],
+        ["Клетка", "Молчат Дома"],
+        ["Do I Wanna Know?", "Arctic Monkeys"],
+        ["Red Right Hand", "Nick Cave & The Bad Seeds"]
+      ]
+    },
+    {
+      re: /одиночеств|тоск|пустот|потер|расстав|прощ|слез|боль|груст|печал|устал|разбит|sad|lonely|miss|goodbye|失恋/i,
+      vibe: "🌙 Тихая меланхолия",
+      sound: "fireflies",
+      tracks: [
+        ["No Surprises", "Radiohead"],
+        ["Космос", "Буерак"],
+        ["Ref:rain", "Aimer"],
+        ["The Night We Met", "Lord Huron"],
+        ["Fourth of July", "Sufjan Stevens"],
+        ["YKWIM?", "Yot Club"],
+        ["В комнате", "Перемотка"],
+        ["Liability", "Lorde"]
+      ]
+    },
+    {
+      re: /кост[её]р|камин|ог[оня]|плам|искр|угол|дров|чай|кофе|какао|кафе|кружк|плед|уют|таверн|дом|coffee|tea|warm|cozy|fire/i,
+      vibe: "🔥 Тёплый вечер",
+      sound: "fire",
+      tracks: [
+        ["Coffee Breath", "Sofia Mills"],
+        ["Кухни", "Бонд с кнопкой"],
+        ["Kirari", "Fujii Kaze"],
+        ["Sunday Morning", "Maroon 5"],
+        ["Chamber of Reflection", "Mac DeMarco"],
+        ["Show Me How", "Men I Trust"],
+        ["Bloom", "The Paper Kites"],
+        ["Sweet Disposition", "The Temper Trap"]
+      ]
+    },
+    {
+      re: /ноч|лун|звезд|светляч|лес|сад|трав|темнот|полноч|спать|сон|кроват|тишин|night|moon|dark|sleep|forest/i,
+      vibe: "✨ Ночная атмосфера",
+      sound: "fireflies",
+      tracks: [
+        ["After Hours", "The Weeknd"],
+        ["Midnight City", "M83"],
+        ["夜に駆ける", "YOASOBI"],
+        ["After Dark", "Mr.Kitty"],
+        ["Space Song", "Beach House"],
+        ["Plastic Love", "Mariya Takeuchi"],
+        ["Тоска", "Молчат Дома"],
+        ["Nights", "Frank Ocean"]
+      ]
+    },
+    {
+      re: /дожд|капл|окн|зонт|туч|пасмурн|сыро|rain|window/i,
+      vibe: "🌧️ Дождливое настроение",
+      sound: "rain",
+      tracks: [
+        ["Rainy Night in Soho", "The Pogues"],
+        ["Ref:rain", "Aimer"],
+        ["Кухни", "Бонд с кнопкой"],
+        ["No Surprises", "Radiohead"],
+        ["The Rain Song", "Led Zeppelin"],
+        ["I Need My Girl", "The National"],
+        ["Merry Christmas Mr. Lawrence", "Ryuichi Sakamoto"],
+        ["Stan", "Lofi Fruits Music"]
+      ]
+    },
+    {
       re: /гроз|гром|молн|ливен|шторм|буря|storm|thunder/i,
       vibe: "⛈️ Дождь и гроза",
       sound: "storm",
       tracks: [
         ["Riders on the Storm", "The Doors"],
-        ["Sweater Weather", "The Neighbourhood"],
-        ["snowfall", "Øneheart & reidenshi"],
-        ["Way Down We Go", "KALEO"]
-      ]
-    },
-    {
-      re: /дожд|капл|окн|зонт|туч|пасмурн|сыро|rain|window/i,
-      vibe: "🌧️ Шум дождя",
-      sound: "rain",
-      tracks: [
-        ["Sweater Weather", "The Neighbourhood"],
-        ["snowfall", "Øneheart & reidenshi"],
-        ["Rainy Night in Soho", "The Pogues"],
-        ["Stan", "Lofi Fruits Music"]
-      ]
-    },
-    {
-      re: /кост[её]р|камин|ог[оня]|плам|искр|угол|дров|чай|кофе|какао|кафе|кружк|плед|уют|таверн|дом|coffee|tea|warm|cozy|fire/i,
-      vibe: "🔥 Треск костра",
-      sound: "fire",
-      tracks: [
-        ["Coffee Breath", "Sofia Mills"],
-        ["death bed (coffee for your head)", "Powfu & beabadoobee"],
-        ["Sunday Morning", "Maroon 5"],
-        ["Chamber of Reflection", "Mac DeMarco"]
-      ]
-    },
-    {
-      re: /ноч|лун|звезд|светляч|лес|сад|трав|темнот|полноч|спать|сон|кроват|тишин|night|moon|dark|sleep|forest/i,
-      vibe: "✨ Светлячки",
-      sound: "fireflies",
-      tracks: [
-        ["Apocalypse", "Cigarettes After Sex"],
-        ["Space Song", "Beach House"],
-        ["Midnight City", "M83"],
-        ["After Dark", "Mr.Kitty"]
-      ]
-    },
-    {
-      re: /губ|объяти|нежн|сердц|люб|поцел|щек|румян|дыхани|коснул|ладон|тепл|палат|бинт|пластыр|утро|kiss|love|heart|touch/i,
-      vibe: "🎹 Lo-Fi Нежность",
-      sound: "lofi",
-      tracks: [
-        ["Sunsetz", "Cigarettes After Sex"],
-        ["Medicine", "Daughter"],
-        ["Mystery of Love", "Sufjan Stevens"],
-        ["Je te laisserai des mots", "Patrick Watson"]
-      ]
-    },
-    {
-      re: /взгляд|опасн|кров|злост|крик|битв|меч|страх|рык|сжал|тен|холод|fight|blood|danger/i,
-      vibe: "⛈️ Гроза и буря",
-      sound: "storm",
-      tracks: [
-        ["505", "Arctic Monkeys"],
-        ["Way Down We Go", "KALEO"],
-        ["Do I Wanna Know?", "Arctic Monkeys"],
-        ["The Hills", "The Weeknd"]
+        ["A Forest", "The Cure"],
+        ["The Killing Moon", "Echo & the Bunnymen"],
+        ["Bury a Friend", "Billie Eilish"],
+        ["Nights in White Satin", "The Moody Blues"],
+        ["слёзы", "ssshhhiiittt!"],
+        ["How to Disappear Completely", "Radiohead"],
+        ["Teardrop", "Massive Attack"]
       ]
     },
     {
       re: /.*/,
-      vibe: "🎹 Lo-Fi и винил",
+      vibe: "🎹 Музыка этой сцены",
       sound: "lofi",
       tracks: [
         ["Resonance", "HOME"],
         ["Sparks", "Coldplay"],
-        ["cardigan", "Taylor Swift"],
-        ["Softcore", "The Neighbourhood"]
+        ["Кухни", "Бонд с кнопкой"],
+        ["Bags", "Clairo"],
+        ["Yoru ni Kakeru", "YOASOBI"],
+        ["Tadow", "Masego & FKJ"],
+        ["Aruarian Dance", "Nujabes"],
+        ["Dreams", "Fleetwood Mac"],
+        ["505", "Arctic Monkeys"],
+        ["Borderline", "Tame Impala"]
       ]
     }
   ];
@@ -176,15 +221,57 @@ import {
   }
 
   function pickAutoTrack(text, shift = 0) {
-    const group = MOOD_TRACKS.find(g => g.re.test(text)) || MOOD_TRACKS[MOOD_TRACKS.length - 1];
-    const idx = (hashText(text) + shift) % group.tracks.length;
+    const source = String(text || "");
+    const lower = source.toLowerCase();
+
+    // If a real artist is explicitly mentioned in the scene, prefer a track by them
+    // instead of letting incidental weather or setting words decide the soundtrack.
+    const artistHints = [
+      [/\bradiohead\b/i, "No Surprises", "Radiohead"],
+      [/\bthe weeknd\b/i, "After Hours", "The Weeknd"],
+      [/бонд\s+с\s+кнопкой/i, "Кухни", "Бонд с кнопкой"],
+      [/\baimer\b/i, "Ref:rain", "Aimer"],
+      [/\byoasobi\b/i, "夜に駆ける", "YOASOBI"],
+      [/\bking\s+gnu\b/i, "SPECIALZ", "King Gnu"],
+      [/\bfujii\s+kaze\b/i, "Kirari", "Fujii Kaze"],
+      [/\bthe\s+doors\b/i, "Riders on the Storm", "The Doors"],
+      [/\bthe\s+neighbourhood\b/i, "Sweater Weather", "The Neighbourhood"],
+      [/\barctic\s+monkeys\b/i, "505", "Arctic Monkeys"]
+    ];
+    const mentioned = artistHints.find(([pattern]) => pattern.test(source));
+    if (mentioned) {
+      return {
+        title: mentioned[1],
+        artist: mentioned[2],
+        vibe: "🎧 Музыкальная отсылка сцены",
+        sound: "lofi",
+        lyric: extractQuote(source)
+      };
+    }
+
+    // Score every mood group by the number of matching cues. Emotional and
+    // relationship cues are checked alongside setting cues, so one mention of
+    // rain or a storm cannot automatically outweigh the actual scene.
+    const scored = MOOD_TRACKS
+      .filter(g => g.re.source !== ".*")
+      .map(g => {
+        const flags = g.re.flags.replace("g", "");
+        const matcher = new RegExp(g.re.source, flags.includes("i") ? flags : flags + "i");
+        const matches = lower.match(new RegExp(matcher.source, "gi"));
+        return { group: g, score: matches ? matches.length : 0 };
+      })
+      .filter(item => item.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    const group = scored[0]?.group || MOOD_TRACKS[MOOD_TRACKS.length - 1];
+    const idx = (hashText(source) + shift) % group.tracks.length;
     const [title, artist] = group.tracks[idx];
     return {
       title,
       artist,
       vibe: group.vibe,
       sound: group.sound,
-      lyric: extractQuote(text)
+      lyric: extractQuote(source)
     };
   }
 
