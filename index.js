@@ -1,22 +1,36 @@
 (() => {
   const EXT_NAME = "st-cozy-vinyl";
   const PROMPT_KEY = "cozy_vinyl_prompt";
+  const META_CACHE_KEY = "st_cozy_vinyl_meta_v1";
   const DEFAULT_PROMPT = `At the very end of every response, include a soundtrack widget matching the current scene's mood using this exact format:\n[vinyl: Song Title | Artist | Emoji + Short Vibe | A short fitting lyric line or poetic description of the scene's atmosphere in Russian]`;
+
+  const MUSIC_SOURCES = ["hybrid", "soundcloud", "itunes", "synth"];
 
   const defaultSettings = {
     pluginEnabled: true,
     enabled: false,
     autoWidget: true,
     sound: true,
+    musicSource: "hybrid",
+    ambientWithMusic: true,
+    showArtwork: true,
     soundMode: "auto",
-    volume: 0.45,
-    quietVolume: 0.3,
+    quietVolume: 0.35,
     autoSpin: true,
     compactMode: false,
     cozyMascot: true,
     favorites: [],
     theme: "glass"
   };
+
+  function cloneDefaultSettings() {
+    return {
+      ...defaultSettings,
+      favorites: []
+    };
+  }
+
+  let fallbackRuntimeSettings = cloneDefaultSettings();
 
   const SOUND_MODES = ["lofi", "rain", "storm", "fire", "fireflies"];
   const SOUND_NAMES = {
@@ -162,16 +176,38 @@
 
   function getSettings() {
     const ctx = window.SillyTavern?.getContext?.();
-    if (!ctx) return defaultSettings;
+    if (!ctx || !ctx.extensionSettings) {
+      return fallbackRuntimeSettings;
+    }
     if (!ctx.extensionSettings[EXT_NAME]) {
-      ctx.extensionSettings[EXT_NAME] = { ...defaultSettings };
+      ctx.extensionSettings[EXT_NAME] = {
+        ...cloneDefaultSettings(),
+        ...fallbackRuntimeSettings,
+        favorites: Array.isArray(fallbackRuntimeSettings.favorites)
+          ? [...fallbackRuntimeSettings.favorites]
+          : []
+      };
     }
     const s = ctx.extensionSettings[EXT_NAME];
-    for (const k of Object.keys(defaultSettings)) {
-      if (s[k] === undefined) s[k] = defaultSettings[k];
+    if (s.quietVolume === undefined && typeof s.volume === "number") {
+      s.quietVolume = s.volume;
     }
-    if (!Array.isArray(s.favorites)) s.favorites = [];
+    const defaults = cloneDefaultSettings();
+    for (const k of Object.keys(defaults)) {
+      if (s[k] === undefined) s[k] = defaults[k];
+    }
+    if (!MUSIC_SOURCES.includes(s.musicSource)) {
+      s.musicSource = "hybrid";
+    }
+    if (!Array.isArray(s.favorites) || s.favorites === defaultSettings.favorites) {
+      s.favorites = Array.isArray(s.favorites) ? [...s.favorites] : [];
+    }
     return s;
+  }
+
+  function saveSettings() {
+    const ctx = window.SillyTavern?.getContext?.();
+    ctx?.saveSettingsDebounced?.();
   }
 
   function makeFavKey(title = "", artist = "") {
@@ -191,6 +227,7 @@
       document.body.classList.add(`st-vinyl-theme-${s.theme}`);
     }
     document.body.classList.toggle("st-vinyl-hide-mascot", s.cozyMascot === false);
+    document.body.classList.toggle("st-vinyl-hide-artwork", s.showArtwork === false);
     document.body.classList.toggle("st-vinyl-disabled", s.pluginEnabled === false);
 
     // Обновляем иконку напитка в чашке под выбранную тему
@@ -238,14 +275,431 @@
     return card.dataset.sound || fromBadge || "lofi";
   }
 
-  // Атмосферный звуковой движок
+  // ---------------------------------------------------------------------------
+  // ☁️ Поиск реальных треков (SoundCloud + iTunes Preview) и кэш обложек
+  // ---------------------------------------------------------------------------
+  const trackMetaCache = new Map();
+  const inflightMetaMap = new Map();
+
+  try {
+    const rawSaved = localStorage.getItem(META_CACHE_KEY);
+    if (rawSaved) {
+      const parsed = JSON.parse(rawSaved);
+      if (parsed && typeof parsed === "object") {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && typeof v === "object") trackMetaCache.set(k, v);
+        }
+      }
+    }
+  } catch (e) {}
+
+  let metaPersistTimer = null;
+  function schedulePersistMetaCache() {
+    if (metaPersistTimer) clearTimeout(metaPersistTimer);
+    metaPersistTimer = setTimeout(() => {
+      try {
+        const entries = Array.from(trackMetaCache.entries()).slice(-150);
+        const obj = {};
+        for (const [k, v] of entries) obj[k] = v;
+        localStorage.setItem(META_CACHE_KEY, JSON.stringify(obj));
+      } catch (e) {}
+    }, 800);
+  }
+
+  function normMatch(str = "") {
+    return String(str)
+      .toLowerCase()
+      .replace(/\(.*?\)|\[.*?\]/g, " ")
+      .replace(/\b(feat\.?|ft\.?|prod\.?)\b.*$/gi, " ")
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function isValidScTrackUrl(url = "") {
+    try {
+      const u = new URL(url, "https://soundcloud.com");
+      if (!/^(www\.|m\.)?soundcloud\.com$/i.test(u.hostname)) return false;
+      const parts = u.pathname.split("/").filter(Boolean);
+      if (parts.length !== 2) return false;
+      const reserved1 = new Set(["search", "discover", "stream", "upload", "you", "pages", "settings", "pro", "go", "messages", "notifications", "charts"]);
+      const reserved2 = new Set(["sets", "likes", "reposts", "tracks", "albums", "followers", "following", "popular-tracks", "spotlight", "comments"]);
+      if (reserved1.has(parts[0].toLowerCase()) || reserved2.has(parts[1].toLowerCase())) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function normalizeScTrackUrl(url = "") {
+    try {
+      const u = new URL(url, "https://soundcloud.com");
+      u.hostname = "soundcloud.com";
+      u.search = "";
+      u.hash = "";
+      return u.toString();
+    } catch {
+      return "";
+    }
+  }
+
+  function upgradeArtworkUrl(url = "") {
+    if (!url) return "";
+    return String(url)
+      .replace(/100x100bb/gi, "300x300bb")
+      .replace(/-large\.(jpg|jpeg|png)/i, "-t300x300.$1");
+  }
+
+  const UNWANTED_REMIX_RE = /\b(schranz|hardstyle|hardtekk|uptempo|frenchcore|bootleg|replikant|flip|mashup|megamix|8d|earrape|bass\s*boosted|nightcore|sped\s*up|karaoke|ringtone|instrumental\s*tribute|tribute\s*to)\b/i;
+
+  function scoreTrackCandidate(candTitle = "", candArtist = "", targetTitle = "", targetArtist = "", extraAdjust = 0) {
+    const ct = normMatch(candTitle);
+    const ca = normMatch(candArtist);
+    const tt = normMatch(targetTitle);
+    const ta = normMatch(targetArtist);
+    const rawCand = `${candTitle} ${candArtist}`;
+    const rawTarget = `${targetTitle} ${targetArtist}`;
+
+    if (!ct || !tt) return -100;
+    let score = extraAdjust;
+
+    if (ct === tt || ct === `${ta} ${tt}` || ct === `${tt} ${ta}`) {
+      score += 55;
+    } else if (ct.includes(tt)) {
+      score += 38;
+    } else {
+      const tWords = tt.split(" ").filter(w => w.length > 2);
+      const matchedWords = tWords.filter(w => ct.includes(w));
+      if (tWords.length > 0 && matchedWords.length >= Math.ceil(tWords.length * 0.7)) {
+        score += 22;
+      } else {
+        score -= 30;
+      }
+    }
+
+    if (ta) {
+      if (ca === ta || ca.includes(ta) || (ta.includes(ca) && ca.length > 2)) {
+        score += 36;
+      } else if (ct.includes(ta)) {
+        score += 26;
+      } else {
+        const aWords = ta.split(" ").filter(w => w.length > 2 && w !== "the");
+        if (aWords.length > 0 && aWords.some(w => ca.includes(w) || ct.includes(w))) {
+          score += 14;
+        }
+      }
+    }
+
+    if (UNWANTED_REMIX_RE.test(rawCand) && !UNWANTED_REMIX_RE.test(rawTarget)) {
+      score -= 55;
+    }
+    if (/\b(remix|edit|cover)\b/i.test(rawCand) && !/\b(remix|edit|cover)\b/i.test(rawTarget)) {
+      score -= 22;
+    }
+
+    return score;
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 5500) {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: ctrl.signal });
+    } finally {
+      clearTimeout(tid);
+    }
+  }
+
+  async function searchSoundCloudTrack(title, artist) {
+    const query = `${title} ${artist}`.trim();
+    if (!query) return null;
+
+    const targetUrl = `https://soundcloud.com/search/sounds?q=${encodeURIComponent(query)}`;
+    const proxyUrl = `/proxy/${encodeURIComponent(targetUrl)}`;
+
+    let html = "";
+    try {
+      const res = await fetchWithTimeout(proxyUrl, {
+        method: "GET",
+        headers: { Accept: "text/html,application/xhtml+xml,*/*;q=0.8" }
+      }, 6000);
+      if (!res.ok) return null;
+      html = await res.text();
+    } catch {
+      return null;
+    }
+
+    if (!html || html.length < 200) return null;
+    const candidates = [];
+
+    const hydMatch = html.match(/window\.__sc_hydration\s*=\s*(\[[\s\S]*?\]);\s*<\/script>/);
+    if (hydMatch) {
+      try {
+        const blocks = JSON.parse(hydMatch[1]);
+        for (const b of blocks) {
+          const items = Array.isArray(b?.data?.collection)
+            ? b.data.collection
+            : (Array.isArray(b?.data) ? b.data : []);
+          for (const it of items) {
+            if (!it || !it.permalink_url || !isValidScTrackUrl(it.permalink_url)) continue;
+            let adjust = 0;
+            if (it.policy === "BLOCK" || it.access === "blocked" || it.streamable === false) adjust -= 120;
+            if (it.policy === "SNIP" || it.access === "preview") adjust -= 32;
+            const dur = Number(it.full_duration || it.duration || 0);
+            if (dur >= 55000 && dur <= 660000) adjust += 12;
+            if (dur > 900000) adjust -= 35;
+
+            candidates.push({
+              scUrl: normalizeScTrackUrl(it.permalink_url),
+              artworkUrl: upgradeArtworkUrl(it.artwork_url || it.user?.avatar_url || ""),
+              policy: it.policy || "",
+              score: scoreTrackCandidate(it.title || "", it.user?.username || "", title, artist, adjust)
+            });
+          }
+        }
+      } catch {}
+    }
+
+    const noscriptRe = /<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>\s*<\/h2>/gi;
+    let m;
+    let rankIdx = 0;
+    while ((m = noscriptRe.exec(html)) !== null) {
+      const rawHref = m[1];
+      const fullUrl = normalizeScTrackUrl(rawHref.startsWith("http") ? rawHref : `https://soundcloud.com${rawHref}`);
+      if (!isValidScTrackUrl(fullUrl)) continue;
+      if (candidates.some(c => c.scUrl === fullUrl)) continue;
+
+      const linkTitle = cleanTagField(m[2]);
+      const slugArtist = fullUrl.split("/")[3]?.replace(/[-_]+/g, " ") || "";
+      const rankBonus = Math.max(0, 10 - rankIdx * 2);
+      rankIdx++;
+
+      candidates.push({
+        scUrl: fullUrl,
+        artworkUrl: "",
+        policy: "",
+        score: scoreTrackCandidate(linkTitle, slugArtist, title, artist, rankBonus)
+      });
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.score - a.score);
+    const best = candidates[0];
+    if (!best || best.score < 12 || best.policy === "BLOCK") return null;
+
+    if (!best.artworkUrl) {
+      try {
+        const oeRes = await fetchWithTimeout(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(best.scUrl)}`, {}, 2500);
+        if (oeRes.ok) {
+          const oe = await oeRes.json();
+          if (oe?.thumbnail_url) best.artworkUrl = upgradeArtworkUrl(oe.thumbnail_url);
+        }
+      } catch {}
+    }
+
+    return best;
+  }
+
+  async function searchItunesTrack(title, artist) {
+    const query = `${title} ${artist}`.trim();
+    if (!query) return null;
+
+    try {
+      const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=6`;
+      const res = await fetchWithTimeout(url, { method: "GET" }, 5000);
+      if (!res.ok) return null;
+      const data = await res.json();
+      const results = Array.isArray(data?.results) ? data.results : [];
+      if (results.length === 0) return null;
+
+      const scored = results
+        .filter(r => r && r.previewUrl)
+        .map((r, idx) => ({
+          previewUrl: r.previewUrl,
+          artworkUrl: upgradeArtworkUrl(r.artworkUrl100 || r.artworkUrl60 || ""),
+          score: scoreTrackCandidate(r.trackName || "", r.artistName || "", title, artist, Math.max(0, 8 - idx * 2))
+        }))
+        .sort((a, b) => b.score - a.score);
+
+      if (scored.length === 0 || scored[0].score < 5) return null;
+      return scored[0];
+    } catch {
+      return null;
+    }
+  }
+
+  function applyMetaToCardDom(card, meta) {
+    if (!card || !meta) return;
+    if (meta.scUrl) {
+      card.dataset.scUrl = meta.scUrl;
+      const linkBtn = card.querySelector(".st-vinyl-link-btn");
+      if (linkBtn) {
+        linkBtn.classList.add("has-sc");
+        linkBtn.title = "Открыть этот трек на SoundCloud";
+      }
+    }
+    if (meta.artworkUrl) {
+      card.dataset.artwork = meta.artworkUrl;
+      const artEl = card.querySelector(".st-vinyl-art");
+      if (artEl) {
+        const safeUrl = String(meta.artworkUrl).replace(/["'()\\]/g, "");
+        artEl.style.backgroundImage = `url("${safeUrl}")`;
+        card.classList.add("has-art");
+      }
+    }
+  }
+
+  function applyMetaAcrossDom(favKey, meta) {
+    if (!meta) return;
+    document.querySelectorAll(".st-vinyl-card").forEach((c) => {
+      if (makeFavKey(c.dataset.title || "", c.dataset.artist || "") === favKey) {
+        applyMetaToCardDom(c, meta);
+      }
+    });
+  }
+
+  async function resolveTrackMetadata(title, artist, explicitScUrl = "", mode = "hybrid", artworkOnly = false) {
+    const key = makeFavKey(title, artist);
+    const cached = trackMetaCache.get(key) || {};
+    const cleanExplicit = explicitScUrl && isValidScTrackUrl(explicitScUrl) ? normalizeScTrackUrl(explicitScUrl) : "";
+    if (cleanExplicit && !cached.scUrl) {
+      cached.scUrl = cleanExplicit;
+    }
+
+    const needSc = !artworkOnly && (mode === "hybrid" || mode === "soundcloud") && !cached.scUrl && !cached.scChecked;
+    const needItunes = (artworkOnly ? !cached.artworkUrl && !cached.itChecked : ((mode === "hybrid" || mode === "itunes") && !cached.previewUrl && !cached.itChecked) || (!cached.artworkUrl && !cached.itChecked));
+
+    if (!needSc && !needItunes) {
+      if (cleanExplicit) {
+        trackMetaCache.set(key, cached);
+        schedulePersistMetaCache();
+      }
+      return cached;
+    }
+
+    const inflightKey = `${key}|${artworkOnly ? "art" : mode}`;
+    if (inflightMetaMap.has(inflightKey)) {
+      return inflightMetaMap.get(inflightKey);
+    }
+
+    const job = (async () => {
+      const tasks = [
+        needSc ? searchSoundCloudTrack(title, artist) : Promise.resolve(null),
+        needItunes ? searchItunesTrack(title, artist) : Promise.resolve(null)
+      ];
+      const [scRes, itRes] = await Promise.all(tasks);
+
+      const next = { ...(trackMetaCache.get(key) || {}), ...cached };
+      if (needSc) {
+        next.scChecked = true;
+        if (scRes?.scUrl) next.scUrl = scRes.scUrl;
+        if (scRes?.artworkUrl && !next.artworkUrl) next.artworkUrl = scRes.artworkUrl;
+      }
+      if (needItunes) {
+        next.itChecked = true;
+        if (itRes?.previewUrl) next.previewUrl = itRes.previewUrl;
+        if (itRes?.artworkUrl) next.artworkUrl = itRes.artworkUrl;
+      }
+      if (cleanExplicit && !next.artworkUrl) {
+        try {
+          const oeRes = await fetchWithTimeout(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(cleanExplicit)}`, {}, 2500);
+          if (oeRes.ok) {
+            const oe = await oeRes.json();
+            if (oe?.thumbnail_url) next.artworkUrl = upgradeArtworkUrl(oe.thumbnail_url);
+          }
+        } catch {}
+      }
+
+      trackMetaCache.set(key, next);
+      schedulePersistMetaCache();
+      applyMetaAcrossDom(key, next);
+      return next;
+    })();
+
+    inflightMetaMap.set(inflightKey, job);
+    try {
+      return await job;
+    } finally {
+      inflightMetaMap.delete(inflightKey);
+    }
+  }
+
+  let artHydrateBusy = false;
+  async function hydrateVisibleCardsArtwork() {
+    if (artHydrateBusy) return;
+    const s = getSettings();
+    if (s.pluginEnabled === false || s.showArtwork === false || s.musicSource === "synth") return;
+
+    const pendingCards = Array.from(document.querySelectorAll(".st-vinyl-card:not(.has-art)")).slice(-8);
+    if (pendingCards.length === 0) return;
+
+    artHydrateBusy = true;
+    try {
+      for (const card of pendingCards) {
+        if (!card.isConnected) continue;
+        const title = card.dataset.title || "";
+        const artist = card.dataset.artist || "";
+        if (!title) continue;
+        const key = makeFavKey(title, artist);
+        const cached = trackMetaCache.get(key);
+        if (cached?.artworkUrl) {
+          applyMetaToCardDom(card, cached);
+          continue;
+        }
+        if (cached?.itChecked) continue;
+        await resolveTrackMetadata(title, artist, card.dataset.scUrl || "", "itunes", true);
+      }
+    } finally {
+      artHydrateBusy = false;
+    }
+  }
+
+  function openSoundCloudLinkForCard(card) {
+    const title = card?.dataset?.title || "";
+    const artist = card?.dataset?.artist || "";
+    const key = makeFavKey(title, artist);
+    const cachedSc = card?.dataset?.scUrl || trackMetaCache.get(key)?.scUrl || "";
+    const targetUrl = cachedSc && isValidScTrackUrl(cachedSc)
+      ? cachedSc
+      : `https://soundcloud.com/search/sounds?q=${encodeURIComponent(`${title} ${artist}`.trim())}`;
+    try {
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    } catch {
+      const a = document.createElement("a");
+      a.href = targetUrl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.click();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 🔊 Гибридный аудио-движок (SoundCloud Widget + Track Preview + Web Audio)
+  // ---------------------------------------------------------------------------
   let audioCtx = null;
-  let stopAudioFn = null;
+  let stopAmbientFn = null;
+  let stopTrackFn = null;
   let currentMasterGain = null;
+  let currentAmbientIsLayered = false;
   let activeAudioCard = null;
+  let activeCardIdentity = null;
+  let activeStatusText = "🔊 NOW PLAYING";
+  let isTrackLoading = false;
+  let playbackToken = 0;
   let iosUnlockAudioEl = null;
+  let trackAudioEl = null;
 
   const SILENT_WAV_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+  function ensureTrackAudioEl() {
+    if (!trackAudioEl) {
+      trackAudioEl = new Audio();
+      trackAudioEl.setAttribute("playsinline", "true");
+      trackAudioEl.setAttribute("webkit-playsinline", "true");
+      trackAudioEl.preload = "auto";
+    }
+    return trackAudioEl;
+  }
 
   function unlockAudioEngine() {
     try {
@@ -264,6 +718,20 @@
       if (p && typeof p.catch === "function") p.catch(() => {});
     } catch (e) {}
 
+    try {
+      const el = ensureTrackAudioEl();
+      if (!el.src) {
+        el.src = SILENT_WAV_URI;
+        el.volume = 0.01;
+        const tp = el.play();
+        if (tp && typeof tp.then === "function") {
+          tp.then(() => {
+            if (el.src === SILENT_WAV_URI) el.pause();
+          }).catch(() => {});
+        }
+      }
+    } catch (e) {}
+
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return null;
 
@@ -279,16 +747,22 @@
       const src = audioCtx.createBufferSource();
       src.buffer = buf;
       src.connect(audioCtx.destination);
+      src.onended = () => { try { src.disconnect(); } catch (e) {} };
       src.start(0);
     } catch (e) {}
 
     return audioCtx;
   }
 
-  function getMasterVolume() {
+  function getVolume01() {
     const s = getSettings();
-    const raw = typeof s.quietVolume === "number" ? s.quietVolume : 0.3;
-    return Math.max(0.05, Math.min(1, raw)) * 1.45;
+    const raw = typeof s.quietVolume === "number" ? s.quietVolume : 0.35;
+    return Math.max(0.05, Math.min(1, raw));
+  }
+
+  function getMasterVolume(layeredUnderMusic = false) {
+    const v = getVolume01();
+    return layeredUnderMusic ? v * 0.36 : v * 1.42;
   }
 
   // 🐾 Мягкое мурчание котика при поглаживании (клике по котику)
@@ -351,6 +825,19 @@
     meowGain.connect(master);
     meow.start(now + 0.08);
     meow.stop(now + 0.6);
+
+    setTimeout(() => {
+      try {
+        carrier.disconnect();
+        lfo.disconnect();
+        lfoGain.disconnect();
+        purrFilter.disconnect();
+        purrGain.disconnect();
+        meow.disconnect();
+        meowGain.disconnect();
+        master.disconnect();
+      } catch (e) {}
+    }, 980);
   }
 
   // 🎚️ Винтажный звук плавной остановки моторчика пластинки при паузе
@@ -364,13 +851,48 @@
       osc.type = "triangle";
       osc.frequency.setValueAtTime(155, now);
       osc.frequency.exponentialRampToValueAtTime(34, now + 0.38);
-      g.gain.setValueAtTime(0.12 * Math.min(1, getMasterVolume()), now);
+      g.gain.setValueAtTime(0.12 * Math.min(1, getMasterVolume(false)), now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
       osc.connect(g);
       g.connect(audioCtx.destination);
+      osc.onended = () => {
+        try { osc.disconnect(); g.disconnect(); } catch (e) {}
+      };
       osc.start(now);
       osc.stop(now + 0.42);
     } catch (e) {}
+  }
+
+  function buildCardIdentity(card) {
+    if (!card) return null;
+    const mes = card.closest("#chat .mes");
+    return {
+      inChat: Boolean(mes),
+      mesId: mes ? (mes.getAttribute("mesid") || "") : "",
+      isPreview: Boolean(card.closest("#st_vinyl_preview")),
+      isShelf: Boolean(card.closest("#st_vinyl_shelf_list")),
+      favKey: makeFavKey(card.dataset.title || "", card.dataset.artist || "")
+    };
+  }
+
+  function reconcileActiveAudioCard() {
+    if (!activeAudioCard || activeAudioCard.isConnected) return;
+    if (activeCardIdentity?.inChat && activeCardIdentity.mesId !== "") {
+      const mes = document.querySelector(`#chat .mes[mesid="${CSS.escape(activeCardIdentity.mesId)}"]`);
+      const replacement = mes?.querySelector(".st-vinyl-card");
+      if (replacement && makeFavKey(replacement.dataset.title || "", replacement.dataset.artist || "") === activeCardIdentity.favKey) {
+        activeAudioCard = replacement;
+        return;
+      }
+    } else if (activeCardIdentity?.isShelf) {
+      const shelfCards = Array.from(document.querySelectorAll("#st_vinyl_shelf_list .st-vinyl-card"));
+      const match = shelfCards.find(c => makeFavKey(c.dataset.title || "", c.dataset.artist || "") === activeCardIdentity.favKey);
+      if (match) {
+        activeAudioCard = match;
+        return;
+      }
+    }
+    stopVinylSound(false);
   }
 
   function syncPowerControlsUi() {
@@ -403,21 +925,23 @@
   }
 
   function syncCardVisualState() {
-    const isOff = getSettings().pluginEnabled === false;
+    const s = getSettings();
+    const isOff = s.pluginEnabled === false;
     document.querySelectorAll(".st-vinyl-card").forEach((c) => {
       const label = c.querySelector(".st-vinyl-label");
       if (c === activeAudioCard) {
-        c.classList.add("is-playing", "is-audio-on");
+        c.classList.add("is-playing");
         c.classList.remove("is-stopping");
-        if (label) label.textContent = "🔊 NOW PLAYING";
+        c.classList.toggle("is-loading", isTrackLoading);
+        c.classList.toggle("is-audio-on", !isTrackLoading);
+        if (label) label.textContent = activeStatusText || "🔊 NOW PLAYING";
       } else {
-        c.classList.remove("is-audio-on");
+        c.classList.remove("is-audio-on", "is-loading");
         if (label) {
           label.textContent = c.classList.contains("is-playing") ? "NOW PLAYING" : "PAUSED";
         }
       }
 
-      // Синхронизируем сердечко избранного
       const favBtn = c.querySelector(".st-vinyl-fav-btn");
       if (favBtn) {
         const fav = isTrackFavorited(c.dataset.title || "", c.dataset.artist || "");
@@ -425,7 +949,6 @@
         favBtn.textContent = fav ? "♥" : "♡";
       }
 
-      // Синхронизируем кнопку выключения ⏻ на карточке
       const powerBtn = c.querySelector(".st-vinyl-power-btn");
       if (powerBtn) {
         powerBtn.classList.toggle("is-off", isOff);
@@ -436,42 +959,122 @@
     syncPowerControlsUi();
   }
 
-  function stopVinylSound(withSpinDown = false) {
-    const prevCard = activeAudioCard;
-    if (stopAudioFn) {
-      stopAudioFn();
-      stopAudioFn = null;
+  let scWidget = null;
+  let scSdkPromise = null;
+  let scBlockedUntil = 0;
+
+  function stopAmbientOnly() {
+    if (stopAmbientFn) {
+      stopAmbientFn();
+      stopAmbientFn = null;
     }
+    currentMasterGain = null;
+    currentAmbientIsLayered = false;
+  }
+
+  function stopTrackOnly() {
+    if (stopTrackFn) {
+      stopTrackFn();
+      stopTrackFn = null;
+    }
+  }
+
+  function stopVinylSound(withSpinDown = false) {
+    playbackToken++;
+    const prevCard = activeAudioCard;
+    isTrackLoading = false;
+    stopTrackOnly();
+    stopAmbientOnly();
+
     if (withSpinDown) {
       playVinylSpinDown();
-      if (prevCard) {
+      if (prevCard && prevCard.isConnected) {
         prevCard.classList.add("is-stopping");
         setTimeout(() => prevCard.classList.remove("is-stopping"), 420);
       }
     }
-    currentMasterGain = null;
+
     activeAudioCard = null;
+    activeCardIdentity = null;
+    activeStatusText = "🔊 NOW PLAYING";
     syncCardVisualState();
   }
 
-  function startVinylSound(cardSoundMode = "lofi", cardEl = null) {
-    stopVinylSound(false);
+  function updateLiveVolumes() {
+    const vol = getVolume01();
+    if (currentMasterGain) {
+      currentMasterGain.gain.value = getMasterVolume(currentAmbientIsLayered);
+    }
+    if (trackAudioEl && !trackAudioEl.paused && trackAudioEl.src !== SILENT_WAV_URI) {
+      trackAudioEl.volume = Math.min(1, vol);
+    }
+    if (scWidget && typeof scWidget.setVolume === "function") {
+      try { scWidget.setVolume(Math.round(vol * 100)); } catch (e) {}
+    }
+  }
+
+  // Переиспользуемые буферы шума без утечки памяти и лагов главного потока
+  const noiseBufferCache = new WeakMap();
+
+  function getSharedNoiseBuffer(ctx, kind = "white") {
+    let byKind = noiseBufferCache.get(ctx);
+    if (!byKind) {
+      byKind = new Map();
+      noiseBufferCache.set(ctx, byKind);
+    }
+    if (byKind.has(kind)) return byKind.get(kind);
+
+    const bufferSize = ctx.sampleRate * 3;
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    let lastOut = 0;
+    for (let i = 0; i < bufferSize; i++) {
+      const white = Math.random() * 2 - 1;
+      if (kind === "rain") {
+        lastOut = (lastOut + 0.12 * white) / 1.12;
+        data[i] = lastOut;
+      } else if (kind === "brown") {
+        lastOut = (lastOut + 0.04 * white) / 1.04;
+        data[i] = lastOut;
+      } else if (kind === "air") {
+        data[i] = white * 0.04;
+      } else if (kind === "vinyl") {
+        data[i] = white * (Math.random() > 0.992 ? 0.45 : 0.045);
+      } else {
+        data[i] = white;
+      }
+    }
+    byKind.set(kind, buffer);
+    return buffer;
+  }
+
+  function startAmbientSynth(mode = "lofi", { layeredUnderMusic = false, withNeedleDrop = true } = {}) {
+    stopAmbientOnly();
     const s = getSettings();
     if (!s.sound) return;
 
-    const mode = cardSoundMode || (s.soundMode && s.soundMode !== "auto" ? s.soundMode : "lofi");
     const ctx = unlockAudioEngine();
     if (!ctx) return;
 
-    if (cardEl) {
-      cardEl.dataset.sound = mode;
-    }
-    activeAudioCard = cardEl;
-    syncCardVisualState();
-
     let active = true;
-    const timers = [];
-    const sources = [];
+    const intervals = new Set();
+    const timeouts = new Set();
+    const loopSources = new Set();
+    const oneShotSources = new Set();
+
+    const addInterval = (fn, ms) => {
+      const id = setInterval(fn, ms);
+      intervals.add(id);
+      return id;
+    };
+    const addTimeout = (fn, ms) => {
+      const id = setTimeout(() => {
+        timeouts.delete(id);
+        fn();
+      }, ms);
+      timeouts.add(id);
+      return id;
+    };
 
     const compressor = ctx.createDynamicsCompressor();
     compressor.threshold.value = -18;
@@ -482,28 +1085,20 @@
     compressor.connect(ctx.destination);
 
     const masterGain = ctx.createGain();
-    masterGain.gain.value = getMasterVolume();
+    masterGain.gain.value = getMasterVolume(layeredUnderMusic);
     masterGain.connect(compressor);
     currentMasterGain = masterGain;
+    currentAmbientIsLayered = layeredUnderMusic;
 
-    const createNoiseSource = (typeFn) => {
-      const bufferSize = ctx.sampleRate * 3;
-      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-      const data = buffer.getChannelData(0);
-      let lastOut = 0;
-      for (let i = 0; i < bufferSize; i++) {
-        const white = Math.random() * 2 - 1;
-        data[i] = typeFn(white, i, lastOut);
-        lastOut = data[i];
-      }
+    const createLoopingNoise = (kind) => {
       const src = ctx.createBufferSource();
-      src.buffer = buffer;
+      src.buffer = getSharedNoiseBuffer(ctx, kind);
       src.loop = true;
-      sources.push(src);
+      loopSources.add(src);
       return src;
     };
 
-    const playNeedleDrop = () => {
+    if (withNeedleDrop) {
       const now = ctx.currentTime;
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
@@ -514,13 +1109,13 @@
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
       osc.connect(g);
       g.connect(masterGain);
+      osc.onended = () => { try { osc.disconnect(); g.disconnect(); } catch (e) {} };
       osc.start(now);
       osc.stop(now + 0.055);
-    };
-    playNeedleDrop();
+    }
 
     if (mode === "rain" || mode === "storm") {
-      const rainSrc = createNoiseSource((w, _, last) => (last + 0.12 * w) / 1.12);
+      const rainSrc = createLoopingNoise("rain");
       const filter = ctx.createBiquadFilter();
       filter.type = "bandpass";
       filter.frequency.value = mode === "storm" ? 760 : 920;
@@ -548,16 +1143,21 @@
         g.gain.exponentialRampToValueAtTime(0.0005, now + 0.085);
         osc.connect(g);
         g.connect(masterGain);
+        osc.onended = () => { try { osc.disconnect(); g.disconnect(); } catch (e) {} };
         osc.start(now);
         osc.stop(now + 0.09);
       };
       playDrop();
-      timers.push(setInterval(playDrop, 290));
+      addInterval(playDrop, 290);
 
       if (mode === "storm") {
         const playThunder = () => {
           if (!active) return;
-          const thSrc = createNoiseSource((w, _, last) => (last + 0.04 * w) / 1.04);
+          const thSrc = ctx.createBufferSource();
+          thSrc.buffer = getSharedNoiseBuffer(ctx, "brown");
+          thSrc.loop = true;
+          oneShotSources.add(thSrc);
+
           const thFilter = ctx.createBiquadFilter();
           thFilter.type = "lowpass";
           thFilter.frequency.value = 185;
@@ -571,14 +1171,18 @@
           thSrc.connect(thFilter);
           thFilter.connect(thGain);
           thGain.connect(masterGain);
+          thSrc.onended = () => {
+            oneShotSources.delete(thSrc);
+            try { thSrc.disconnect(); thFilter.disconnect(); thGain.disconnect(); } catch (e) {}
+          };
           thSrc.start(now);
           thSrc.stop(now + 4.2);
         };
-        setTimeout(playThunder, 250);
-        timers.push(setInterval(playThunder, 6200));
+        addTimeout(playThunder, 250);
+        addInterval(playThunder, 6200);
       }
     } else if (mode === "fire") {
-      const warmth = createNoiseSource((w, _, last) => (last + 0.04 * w) / 1.04);
+      const warmth = createLoopingNoise("brown");
       const lowFilter = ctx.createBiquadFilter();
       lowFilter.type = "lowpass";
       lowFilter.frequency.value = 190;
@@ -589,7 +1193,7 @@
       warmGain.connect(masterGain);
       warmth.start();
 
-      const crackleNoise = createNoiseSource((w) => w);
+      const crackleNoise = createLoopingNoise("white");
       crackleNoise.start();
 
       const triggerCracklePop = (freq, duration, peakGain, qVal = 2.0) => {
@@ -609,7 +1213,7 @@
         bp.connect(g);
         g.connect(masterGain);
 
-        setTimeout(() => {
+        addTimeout(() => {
           try {
             crackleNoise.disconnect(bp);
             bp.disconnect();
@@ -620,7 +1224,7 @@
 
       triggerCracklePop(1650, 0.024, 0.24, 2.2);
 
-      const fireTimer = setInterval(() => {
+      addInterval(() => {
         if (!active) return;
         if (Math.random() < 0.78) {
           const freq = 1200 + Math.random() * 1900;
@@ -629,7 +1233,7 @@
           triggerCracklePop(freq, dur, peak, 2.2);
         }
         if (Math.random() < 0.38) {
-          setTimeout(() => {
+          addTimeout(() => {
             if (!active) return;
             triggerCracklePop(1700 + Math.random() * 1400, 0.014 + Math.random() * 0.016, 0.14 + Math.random() * 0.14, 2.5);
           }, 35 + Math.random() * 60);
@@ -638,93 +1242,501 @@
           triggerCracklePop(380 + Math.random() * 360, 0.04 + Math.random() * 0.03, 0.18 + Math.random() * 0.12, 1.4);
         }
       }, 155);
-      timers.push(fireTimer);
     } else if (mode === "fireflies") {
-      const nightAir = createNoiseSource((w) => w * 0.04);
+      const nightAir = createLoopingNoise("air");
       const airFilter = ctx.createBiquadFilter();
       airFilter.type = "bandpass";
       airFilter.frequency.value = 2400;
       airFilter.Q.value = 2.5;
       const airGain = ctx.createGain();
-      airGain.gain.value = 0.06;
+      airGain.gain.value = 0.08;
       nightAir.connect(airFilter);
       airFilter.connect(airGain);
       airGain.connect(masterGain);
       nightAir.start();
 
-      const chimeNotes = [329.63, 392.00, 493.88, 523.25, 659.25, 783.99, 987.77];
-      const playChime = () => {
-        if (!active) return;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "sine";
-        osc.frequency.value = chimeNotes[Math.floor(Math.random() * chimeNotes.length)];
-        const now = ctx.currentTime;
-        gain.gain.setValueAtTime(0.001, now);
-        gain.gain.exponentialRampToValueAtTime(0.095, now + 0.05);
-        gain.gain.exponentialRampToValueAtTime(0.0005, now + 2.4);
-        osc.connect(gain);
-        gain.connect(masterGain);
-        osc.start(now);
-        osc.stop(now + 2.5);
-      };
-      playChime();
-      timers.push(setInterval(playChime, 1250));
+      // Если поверх играет реальная песня — не мешаем ей синтезаторными нотами
+      if (!layeredUnderMusic) {
+        const chimeNotes = [329.63, 392.00, 493.88, 523.25, 659.25, 783.99, 987.77];
+        const playChime = () => {
+          if (!active) return;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.value = chimeNotes[Math.floor(Math.random() * chimeNotes.length)];
+          const now = ctx.currentTime;
+          gain.gain.setValueAtTime(0.001, now);
+          gain.gain.exponentialRampToValueAtTime(0.095, now + 0.05);
+          gain.gain.exponentialRampToValueAtTime(0.0005, now + 2.4);
+          osc.connect(gain);
+          gain.connect(masterGain);
+          osc.onended = () => { try { osc.disconnect(); gain.disconnect(); } catch (e) {} };
+          osc.start(now);
+          osc.stop(now + 2.5);
+        };
+        playChime();
+        addInterval(playChime, 1250);
+      }
     } else {
-      const vinylNoise = createNoiseSource((w) => w * (Math.random() > 0.992 ? 0.45 : 0.045));
+      const vinylNoise = createLoopingNoise("vinyl");
       const filter = ctx.createBiquadFilter();
       filter.type = "bandpass";
       filter.frequency.value = 1150;
       filter.Q.value = 0.9;
       const noiseGain = ctx.createGain();
-      noiseGain.gain.value = 0.11;
+      noiseGain.gain.value = layeredUnderMusic ? 0.16 : 0.11;
       vinylNoise.connect(filter);
       filter.connect(noiseGain);
       noiseGain.connect(masterGain);
       vinylNoise.start();
 
-      const chords = [
-        [261.63, 329.63, 392.00, 493.88],
-        [220.00, 261.63, 329.63, 392.00],
-        [174.61, 220.00, 261.63, 349.23],
-        [196.00, 246.94, 293.66, 392.00]
-      ];
-      let chordIdx = 0;
-      const playChord = () => {
-        if (!active) return;
-        const chord = chords[chordIdx % chords.length];
-        chordIdx++;
-        const now = ctx.currentTime;
-        chord.forEach((freq, i) => {
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = i % 2 === 0 ? "triangle" : "sine";
-          osc.frequency.value = freq;
-          const lp = ctx.createBiquadFilter();
-          lp.type = "lowpass";
-          lp.frequency.value = 920;
-          const startAt = now + i * 0.09;
-          gain.gain.setValueAtTime(0.001, startAt);
-          gain.gain.exponentialRampToValueAtTime(0.095, startAt + 0.12);
-          gain.gain.exponentialRampToValueAtTime(0.0008, now + 2.35);
-          osc.connect(lp);
-          lp.connect(gain);
-          gain.connect(masterGain);
-          osc.start(startAt);
-          osc.stop(now + 2.45);
-        });
-      };
-      playChord();
-      timers.push(setInterval(playChord, 2350));
+      if (!layeredUnderMusic) {
+        const chords = [
+          [261.63, 329.63, 392.00, 493.88],
+          [220.00, 261.63, 329.63, 392.00],
+          [174.61, 220.00, 261.63, 349.23],
+          [196.00, 246.94, 293.66, 392.00]
+        ];
+        let chordIdx = 0;
+        const playChord = () => {
+          if (!active) return;
+          const chord = chords[chordIdx % chords.length];
+          chordIdx++;
+          const now = ctx.currentTime;
+          chord.forEach((freq, i) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = i % 2 === 0 ? "triangle" : "sine";
+            osc.frequency.value = freq;
+            const lp = ctx.createBiquadFilter();
+            lp.type = "lowpass";
+            lp.frequency.value = 920;
+            const startAt = now + i * 0.09;
+            gain.gain.setValueAtTime(0.001, startAt);
+            gain.gain.exponentialRampToValueAtTime(0.095, startAt + 0.12);
+            gain.gain.exponentialRampToValueAtTime(0.0008, now + 2.35);
+            osc.connect(lp);
+            lp.connect(gain);
+            gain.connect(masterGain);
+            osc.onended = () => { try { osc.disconnect(); lp.disconnect(); gain.disconnect(); } catch (e) {} };
+            osc.start(startAt);
+            osc.stop(now + 2.45);
+          });
+        };
+        playChord();
+        addInterval(playChord, 2350);
+      }
     }
 
-    stopAudioFn = () => {
+    stopAmbientFn = () => {
       active = false;
-      timers.forEach(clearInterval);
-      sources.forEach((s) => {
-        try { s.stop(); } catch (e) {}
+      intervals.forEach(clearInterval);
+      intervals.clear();
+      timeouts.forEach(clearTimeout);
+      timeouts.clear();
+      loopSources.forEach((src) => {
+        try { src.stop(); } catch (e) {}
+        try { src.disconnect(); } catch (e) {}
       });
+      loopSources.clear();
+      oneShotSources.forEach((src) => {
+        try { src.stop(); } catch (e) {}
+        try { src.disconnect(); } catch (e) {}
+      });
+      oneShotSources.clear();
+      try { masterGain.disconnect(); } catch (e) {}
+      try { compressor.disconnect(); } catch (e) {}
     };
+  }
+
+  function loadSoundCloudSdk() {
+    if (window.SC && window.SC.Widget) {
+      return Promise.resolve(window.SC);
+    }
+    if (Date.now() < scBlockedUntil) {
+      return Promise.reject(new Error("SC_COOLDOWN"));
+    }
+    if (scSdkPromise) return scSdkPromise;
+
+    scSdkPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const script = document.createElement("script");
+      script.src = "https://w.soundcloud.com/player/api.js";
+      script.async = true;
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        scSdkPromise = null;
+        scBlockedUntil = Date.now() + 90000;
+        reject(new Error("SC_TIMEOUT"));
+      }, 6000);
+
+      script.onload = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (window.SC && window.SC.Widget) {
+          resolve(window.SC);
+        } else {
+          scSdkPromise = null;
+          scBlockedUntil = Date.now() + 90000;
+          reject(new Error("SC_NO_GLOBAL"));
+        }
+      };
+
+      script.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        scSdkPromise = null;
+        scBlockedUntil = Date.now() + 90000;
+        reject(new Error("SC_LOAD_ERR"));
+      };
+
+      document.head.appendChild(script);
+    });
+
+    return scSdkPromise;
+  }
+
+  function ensureSoundCloudIframe(initialTrackUrl) {
+    let host = document.getElementById("st_vinyl_sc_host");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "st_vinyl_sc_host";
+      host.style.cssText = "position:fixed;left:-9999px;bottom:0;width:220px;height:120px;opacity:0.001;pointer-events:none;z-index:-1;overflow:hidden;";
+      document.body.appendChild(host);
+    }
+    let iframe = host.querySelector("iframe");
+    let isFresh = false;
+    if (!iframe) {
+      isFresh = true;
+      iframe = document.createElement("iframe");
+      iframe.id = "st_vinyl_sc_iframe";
+      iframe.width = "220";
+      iframe.height = "120";
+      iframe.setAttribute("allow", "autoplay; encrypted-media");
+      iframe.setAttribute("frameborder", "no");
+      iframe.setAttribute("scrolling", "no");
+      iframe.src = `https://w.soundcloud.com/player/?url=${encodeURIComponent(initialTrackUrl)}&auto_play=true&buying=false&sharing=false&download=false&show_artwork=false&show_playcount=false&show_user=false&single_active=true`;
+      host.appendChild(iframe);
+    }
+    return { iframe, isFresh };
+  }
+
+  async function playSoundCloudStream(scUrl, token, onFallback) {
+    stopTrackOnly();
+    let SC;
+    try {
+      SC = await loadSoundCloudSdk();
+    } catch {
+      return false;
+    }
+    if (token !== playbackToken) return true;
+
+    return new Promise((resolve) => {
+      let resolved = false;
+      let started = false;
+      const { iframe, isFresh } = ensureSoundCloudIframe(scUrl);
+      const widget = scWidget || SC.Widget(iframe);
+      scWidget = widget;
+
+      const finishAttempt = (ok) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(watchdog);
+        resolve(ok);
+      };
+
+      const watchdog = setTimeout(() => {
+        if (!started && token === playbackToken) {
+          finishAttempt(false);
+        }
+      }, 6200);
+
+      try {
+        widget.unbind(SC.Widget.Events.PLAY);
+        widget.unbind(SC.Widget.Events.PLAY_PROGRESS);
+        widget.unbind(SC.Widget.Events.FINISH);
+        widget.unbind(SC.Widget.Events.ERROR);
+      } catch (e) {}
+
+      const markPlaying = () => {
+        if (token !== playbackToken || started) return;
+        started = true;
+        isTrackLoading = false;
+        activeStatusText = "☁️ SOUNDCLOUD";
+        try { widget.setVolume(Math.round(getVolume01() * 100)); } catch (e) {}
+        syncCardVisualState();
+        finishAttempt(true);
+      };
+
+      widget.bind(SC.Widget.Events.PLAY, markPlaying);
+      widget.bind(SC.Widget.Events.PLAY_PROGRESS, (ev) => {
+        if (ev && ev.currentPosition > 0) markPlaying();
+      });
+      widget.bind(SC.Widget.Events.FINISH, () => {
+        if (token !== playbackToken) return;
+        try {
+          widget.seekTo(0);
+          widget.play();
+        } catch (e) {}
+      });
+      widget.bind(SC.Widget.Events.ERROR, () => {
+        if (token !== playbackToken) return;
+        if (!started) {
+          finishAttempt(false);
+        } else if (onFallback) {
+          onFallback();
+        }
+      });
+
+      stopTrackFn = () => {
+        clearTimeout(watchdog);
+        try {
+          widget.unbind(SC.Widget.Events.PLAY);
+          widget.unbind(SC.Widget.Events.PLAY_PROGRESS);
+          widget.unbind(SC.Widget.Events.FINISH);
+          widget.unbind(SC.Widget.Events.ERROR);
+          widget.pause();
+        } catch (e) {}
+      };
+
+      const onReadyToPlay = () => {
+        if (token !== playbackToken) return;
+        try {
+          widget.setVolume(Math.round(getVolume01() * 100));
+          widget.getCurrentSound((snd) => {
+            if (token !== playbackToken) return;
+            if (snd && (snd.policy === "BLOCK" || snd.streamable === false)) {
+              finishAttempt(false);
+              return;
+            }
+          });
+          widget.play();
+        } catch {
+          finishAttempt(false);
+        }
+      };
+
+      if (isFresh) {
+        widget.bind(SC.Widget.Events.READY, function handleInitReady() {
+          try { widget.unbind(SC.Widget.Events.READY); } catch (e) {}
+          onReadyToPlay();
+        });
+      } else {
+        widget.load(scUrl, {
+          auto_play: true,
+          buying: false,
+          sharing: false,
+          download: false,
+          show_artwork: false,
+          show_playcount: false,
+          show_user: false,
+          single_active: true,
+          callback: onReadyToPlay
+        });
+      }
+    });
+  }
+
+  async function playPreviewStream(previewUrl, token) {
+    stopTrackOnly();
+    if (!previewUrl) return false;
+
+    const el = ensureTrackAudioEl();
+    let fadeTimer = null;
+
+    const clearFade = () => {
+      if (fadeTimer) {
+        clearInterval(fadeTimer);
+        fadeTimer = null;
+      }
+    };
+
+    const fadeIn = () => {
+      clearFade();
+      const target = Math.min(1, getVolume01());
+      let step = 0;
+      el.volume = Math.min(target, 0.04);
+      fadeTimer = setInterval(() => {
+        if (token !== playbackToken || el.paused) {
+          clearFade();
+          return;
+        }
+        step++;
+        const nextV = Math.min(target, (getVolume01() * step) / 8);
+        el.volume = Math.max(0.01, Math.min(1, nextV));
+        if (step >= 8) clearFade();
+      }, 45);
+    };
+
+    const onTimeUpdate = () => {
+      if (token !== playbackToken) return;
+      const dur = el.duration;
+      if (Number.isFinite(dur) && dur > 4 && el.currentTime >= dur - 0.85) {
+        const remain = Math.max(0, (dur - el.currentTime) / 0.85);
+        el.volume = Math.max(0.02, Math.min(1, getVolume01() * remain));
+      }
+    };
+
+    const onEnded = () => {
+      if (token !== playbackToken) return;
+      try {
+        el.currentTime = 0;
+        const p = el.play();
+        if (p && typeof p.then === "function") p.then(fadeIn).catch(() => {});
+        else fadeIn();
+      } catch (e) {}
+    };
+
+    el.addEventListener("timeupdate", onTimeUpdate);
+    el.addEventListener("ended", onEnded);
+
+    stopTrackFn = () => {
+      clearFade();
+      el.removeEventListener("timeupdate", onTimeUpdate);
+      el.removeEventListener("ended", onEnded);
+      try {
+        el.pause();
+      } catch (e) {}
+    };
+
+    try {
+      el.src = previewUrl;
+      el.currentTime = 0;
+      el.volume = Math.min(1, getVolume01() * 0.15);
+      await el.play();
+      if (token !== playbackToken) {
+        stopTrackOnly();
+        return true;
+      }
+      fadeIn();
+      isTrackLoading = false;
+      activeStatusText = "🔊 NOW PLAYING";
+      syncCardVisualState();
+      return true;
+    } catch {
+      stopTrackOnly();
+      return false;
+    }
+  }
+
+  function updateCardAmbientLayer(nextMode, cardEl) {
+    const s = getSettings();
+    if (!s.sound) return;
+    if (cardEl) cardEl.dataset.sound = nextMode;
+
+    if (activeAudioCard === cardEl && stopTrackFn) {
+      if (s.ambientWithMusic !== false) {
+        startAmbientSynth(nextMode, { layeredUnderMusic: true, withNeedleDrop: false });
+      } else {
+        stopAmbientOnly();
+      }
+      syncCardVisualState();
+      return;
+    }
+
+    startVinylSound(nextMode, cardEl);
+  }
+
+  async function startVinylSound(cardSoundMode = "lofi", cardEl = null) {
+    stopVinylSound(false);
+    const s = getSettings();
+    if (!s.sound) return;
+
+    const myToken = ++playbackToken;
+    const mode = cardSoundMode || (s.soundMode && s.soundMode !== "auto" ? s.soundMode : "lofi");
+    unlockAudioEngine();
+
+    if (cardEl) {
+      cardEl.dataset.sound = mode;
+    }
+    activeAudioCard = cardEl;
+    activeCardIdentity = buildCardIdentity(cardEl);
+
+    const musicSource = MUSIC_SOURCES.includes(s.musicSource) ? s.musicSource : "hybrid";
+    const title = cardEl?.dataset?.title || "";
+    const artist = cardEl?.dataset?.artist || "";
+    const explicitScUrl = cardEl?.dataset?.scUrl || "";
+
+    if (musicSource === "synth" || !title) {
+      isTrackLoading = false;
+      activeStatusText = "🔊 AMBIENT";
+      startAmbientSynth(mode, { layeredUnderMusic: false, withNeedleDrop: true });
+      syncCardVisualState();
+      return;
+    }
+
+    isTrackLoading = true;
+    activeStatusText = "⏳ LOADING...";
+    if (s.ambientWithMusic !== false) {
+      startAmbientSynth(mode, { layeredUnderMusic: true, withNeedleDrop: true });
+    }
+    syncCardVisualState();
+
+    const activateSynthFallback = () => {
+      if (myToken !== playbackToken) return;
+      stopTrackOnly();
+      isTrackLoading = false;
+      activeStatusText = "🔊 AMBIENT";
+      startAmbientSynth(mode, { layeredUnderMusic: false, withNeedleDrop: false });
+      syncCardVisualState();
+    };
+
+    let meta = {};
+    try {
+      meta = await resolveTrackMetadata(title, artist, explicitScUrl, musicSource, false);
+    } catch {}
+    if (myToken !== playbackToken) return;
+
+    if (cardEl && cardEl.isConnected) {
+      applyMetaToCardDom(cardEl, meta);
+    }
+
+    const tryPreviewFallback = async () => {
+      if (myToken !== playbackToken) return;
+      let previewUrl = meta?.previewUrl || "";
+      if (!previewUrl && musicSource === "hybrid") {
+        const extra = await resolveTrackMetadata(title, artist, explicitScUrl, "itunes", false);
+        if (myToken !== playbackToken) return;
+        previewUrl = extra?.previewUrl || "";
+      }
+      if (previewUrl) {
+        const ok = await playPreviewStream(previewUrl, myToken);
+        if (ok) return;
+      }
+      activateSynthFallback();
+    };
+
+    if ((musicSource === "hybrid" || musicSource === "soundcloud") && meta?.scUrl) {
+      const scOk = await playSoundCloudStream(meta.scUrl, myToken, () => {
+        if (musicSource === "hybrid") {
+          void tryPreviewFallback();
+        } else {
+          activateSynthFallback();
+        }
+      });
+      if (myToken !== playbackToken) return;
+      if (scOk) return;
+
+      if (musicSource === "soundcloud") {
+        if (window.toastr?.warning) {
+          window.toastr.warning("SoundCloud недоступен (проверьте VPN или переключите источник на Авто-связку). Включён уютный винил 🎹");
+        }
+        activateSynthFallback();
+        return;
+      }
+    } else if (musicSource === "soundcloud") {
+      if (window.toastr?.info) {
+        window.toastr.info("Трек на SoundCloud не найден или недоступен прокси ST — включён атмосферный звук 🎹");
+      }
+      activateSynthFallback();
+      return;
+    }
+
+    await tryPreviewFallback();
   }
 
   function setPluginEnabled(nextState, notify = false) {
@@ -735,6 +1747,9 @@
       stopVinylSound(false);
       document.querySelectorAll("#chat .st-vinyl-auto-mount").forEach((el) => el.remove());
     }
+    document.querySelectorAll("#chat .mes").forEach((m) => {
+      delete m.dataset.vinylScanSig;
+    });
 
     applyTheme();
     updatePrompt();
@@ -768,13 +1783,57 @@
       .trim();
   }
 
-  const VINYL_REGEX = /\[vinyl:\s*([^|\]]+?)\s*\|\s*([^|\]]+?)\s*\|\s*([^|\]]+?)(?:\s*\|\s*([\s\S]+?))?\s*\](?!\s*—)/gi;
+  const VINYL_REGEX = /\[vinyl:\s*([^|\[\]\r\n]+?)\s*\|\s*([^|\[\]\r\n]+?)\s*\|\s*([^|\[\]\r\n]+?)(?:\s*\|\s*([^\[\]]+?))?\s*\]/gi;
 
-  // SVG уютного котика на крышке виниловой деки и иконка выключения ⏻
+  function splitLyricAndScUrl(fourthField = "") {
+    if (!fourthField) return { lyric: "", scUrl: "" };
+    const raw = String(fourthField).trim();
+    const urlTail = raw.match(/^(.*?)\|\s*(https?:\/\/[^\s|\]]+)\s*$/i);
+    if (urlTail) {
+      return { lyric: urlTail[1].trim(), scUrl: urlTail[2].trim() };
+    }
+    if (/^https?:\/\/(www\.|m\.)?soundcloud\.com\//i.test(raw)) {
+      return { lyric: "", scUrl: raw };
+    }
+    return { lyric: raw, scUrl: "" };
+  }
+
+  // SVG уютного котика, иконка SoundCloud ☁ и иконка питания ⏻
   const CAT_SVG = `<svg viewBox="0 0 32 20" aria-hidden="true"><path class="st-cat-tail" d="M6 15 C2 14, 1 9, 4 7"/><g class="st-cat-body"><ellipse cx="15" cy="14" rx="8.5" ry="5"/><circle cx="23" cy="11" r="4.2"/><polygon points="20,8 21.2,3.5 23.8,7.2"/><polygon points="23.5,7.2 26.2,3.8 26.8,8.5"/></g></svg><span class="st-cat-zzz">zZz</span><span class="st-cat-heart">♥</span>`;
   const POWER_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>`;
+  const CLOUD_SVG = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.5 19H9a5 5 0 0 1-.4-9.98A6.5 6.5 0 0 1 21 10.5c0 .19-.01.38-.03.56A4 4 0 0 1 17.5 19Z"/></svg>`;
 
-  function buildVinylHtml(title, artist, vibe, lyric, sound = "") {
+  function updateCardMarquee(card) {
+    if (!card || !card.isConnected) return;
+    [
+      [".st-vinyl-title-wrap", ".st-vinyl-title"],
+      [".st-vinyl-artist-wrap", ".st-vinyl-artist"]
+    ].forEach(([wrapSel, textSel]) => {
+      const wrap = card.querySelector(wrapSel);
+      const textEl = card.querySelector(textSel);
+      if (!wrap || !textEl) return;
+      textEl.classList.remove("is-marquee");
+      textEl.style.removeProperty("--st-marquee-shift");
+      const wrapW = wrap.clientWidth;
+      const textW = textEl.scrollWidth;
+      if (wrapW > 20 && textW > wrapW + 4) {
+        const shiftPx = Math.ceil(textW - wrapW + 16);
+        textEl.style.setProperty("--st-marquee-shift", `-${shiftPx}px`);
+        textEl.classList.add("is-marquee");
+      }
+    });
+  }
+
+  let marqueeRaf = 0;
+  function scheduleRefreshMarquees() {
+    if (marqueeRaf) cancelAnimationFrame(marqueeRaf);
+    marqueeRaf = requestAnimationFrame(() => {
+      marqueeRaf = 0;
+      document.querySelectorAll(".st-vinyl-card").forEach(updateCardMarquee);
+    });
+  }
+
+  function buildVinylHtml(title, artist, vibe, lyric, sound = "", explicitScUrl = "") {
     const s = getSettings();
     const cleanTitle = cleanTagField(title);
     const cleanArtist = cleanTagField(artist);
@@ -787,22 +1846,26 @@
     const statusText = s.autoSpin ? "NOW PLAYING" : "PAUSED";
     const fav = isTrackFavorited(cleanTitle, cleanArtist);
     const drinkIcon = THEME_DRINKS[s.theme] || "☕";
-    const isOff = s.pluginEnabled === false;
-    const powerTitle = isOff ? "Включить расширение Cozy Vinyl" : "Выключить расширение Cozy Vinyl";
+
+    const cachedMeta = trackMetaCache.get(makeFavKey(cleanTitle, cleanArtist)) || {};
+    const resolvedScUrl = (explicitScUrl && isValidScTrackUrl(explicitScUrl) ? normalizeScTrackUrl(explicitScUrl) : "") || cachedMeta.scUrl || "";
+    const rawArtUrl = cachedMeta.artworkUrl || "";
+    const safeArtCss = rawArtUrl ? String(rawArtUrl).replace(/["'()\\]/g, "") : "";
+    const artClass = safeArtCss ? "has-art" : "";
+    const artStyle = safeArtCss ? ` style="background-image:url(&quot;${escapeHtml(safeArtCss)}&quot;);"` : "";
+    const scAttr = resolvedScUrl ? ` data-sc-url="${escapeHtml(resolvedScUrl)}"` : "";
+    const linkTitle = resolvedScUrl ? "Открыть этот трек на SoundCloud" : "Найти этот трек на SoundCloud";
 
     const t = escapeHtml(cleanTitle);
     const a = escapeHtml(cleanArtist);
     const v = escapeHtml(cleanVibe);
     const lEsc = escapeHtml(cleanLyric);
 
-    const titleMarquee = cleanTitle.length > 26 ? "is-marquee" : "";
-    const artistMarquee = cleanArtist.length > 32 ? "is-marquee" : "";
-
     const l = cleanLyric
       ? `<div class="st-vinyl-wave"></div><div class="st-vinyl-lyric">«${lEsc}»</div>`
       : "";
 
-    return `<div class="st-vinyl-card ${playClass} ${compactClass}" data-sound="${resolvedSound}" data-title="${t}" data-artist="${a}" data-vibe="${v}" data-lyric="${lEsc}" title="Нажми на пластинку для звука, на котика — чтобы погладить, на плашку вайба — для смены погоды"><div class="st-vinyl-fx"><span class="st-vinyl-ember e1"></span><span class="st-vinyl-ember e2"></span><span class="st-vinyl-ember e3"></span><span class="st-vinyl-firefly f1"></span><span class="st-vinyl-firefly f2"></span><span class="st-vinyl-firefly f3"></span></div><div class="st-vinyl-deck"><div class="st-vinyl-cat" title="Погладить котика">${CAT_SVG}</div><div class="st-vinyl-disc"></div><div class="st-vinyl-sheen"></div><div class="st-vinyl-arm"></div><div class="st-vinyl-led"></div><div class="st-vinyl-cup"><span class="st-vinyl-steam s1"></span><span class="st-vinyl-steam s2"></span><span class="st-vinyl-cup-icon">${drinkIcon}</span></div><div class="st-vinyl-notes"><span class="st-vinyl-note n1">♪</span><span class="st-vinyl-note n2">♫</span><span class="st-vinyl-note n3">✦</span></div></div><div class="st-vinyl-info"><div class="st-vinyl-top"><span class="st-vinyl-status"><span class="st-vinyl-eq"><span></span><span></span><span></span><span></span></span><span class="st-vinyl-label">${statusText}</span></span><span class="st-vinyl-actions"><span class="st-vinyl-vibe" title="Нажми, чтобы переключить атмосферу (Lo-Fi / Дождь / Гроза / Костёр / Светлячки)">${v}</span><span class="st-vinyl-fav-btn ${fav ? "is-fav" : ""}" title="Сохранить пластинку в коллекцию">${fav ? "♥" : "♡"}</span><span class="st-vinyl-mini-btn" title="Свернуть / развернуть плеер">${s.compactMode ? "+" : "–"}</span><span class="st-vinyl-power-btn ${isOff ? "is-off" : ""}" title="${powerTitle}">${POWER_SVG}</span></span></div><div class="st-vinyl-title-wrap"><div class="st-vinyl-title ${titleMarquee}">${t}</div></div><div class="st-vinyl-artist-wrap"><div class="st-vinyl-artist ${artistMarquee}">${a}</div></div>${l}</div></div>`;
+    return `<div class="st-vinyl-card ${playClass} ${compactClass} ${artClass}" data-sound="${resolvedSound}" data-title="${t}" data-artist="${a}" data-vibe="${v}" data-lyric="${lEsc}"${scAttr} title="Нажми на пластинку для музыки, на котика — чтобы погладить, на плашку вайба — для смены погоды"><div class="st-vinyl-fx"><span class="st-vinyl-ember e1"></span><span class="st-vinyl-ember e2"></span><span class="st-vinyl-ember e3"></span><span class="st-vinyl-firefly f1"></span><span class="st-vinyl-firefly f2"></span><span class="st-vinyl-firefly f3"></span></div><div class="st-vinyl-deck"><div class="st-vinyl-cat" title="Погладить котика">${CAT_SVG}</div><div class="st-vinyl-disc"><span class="st-vinyl-art"${artStyle}></span></div><div class="st-vinyl-sheen"></div><div class="st-vinyl-arm"></div><div class="st-vinyl-led"></div><div class="st-vinyl-cup"><span class="st-vinyl-steam s1"></span><span class="st-vinyl-steam s2"></span><span class="st-vinyl-cup-icon">${drinkIcon}</span></div><div class="st-vinyl-notes"><span class="st-vinyl-note n1">♪</span><span class="st-vinyl-note n2">♫</span><span class="st-vinyl-note n3">✦</span></div></div><div class="st-vinyl-info"><div class="st-vinyl-top"><span class="st-vinyl-status"><span class="st-vinyl-eq"><span></span><span></span><span></span><span></span></span><span class="st-vinyl-label">${statusText}</span></span><span class="st-vinyl-actions"><span class="st-vinyl-vibe" title="Нажми, чтобы переключить атмосферу (Lo-Fi / Дождь / Гроза / Костёр / Светлячки)">${v}</span><span class="st-vinyl-link-btn ${resolvedScUrl ? "has-sc" : ""}" title="${linkTitle}">${CLOUD_SVG}</span><span class="st-vinyl-fav-btn ${fav ? "is-fav" : ""}" title="Сохранить пластинку в коллекцию">${fav ? "♥" : "♡"}</span><span class="st-vinyl-mini-btn" title="Свернуть / развернуть плеер">${s.compactMode ? "+" : "–"}</span></span></div><div class="st-vinyl-title-wrap"><div class="st-vinyl-title">${t}</div></div><div class="st-vinyl-artist-wrap"><div class="st-vinyl-artist">${a}</div></div>${l}</div></div>`;
   }
 
   function renderFavoritesShelf() {
@@ -820,8 +1883,10 @@
     }
 
     listEl.innerHTML = favs
-      .map(f => buildVinylHtml(f.title, f.artist, f.vibe || "🎹 Lo-Fi и винил", f.lyric || "", f.sound || ""))
+      .map(f => buildVinylHtml(f.title, f.artist, f.vibe || "🎹 Lo-Fi и винил", f.lyric || "", f.sound || "", f.scUrl || ""))
       .join("");
+    scheduleRefreshMarquees();
+    void hydrateVisibleCardsArtwork();
   }
 
   function toggleFavoriteFromCard(card) {
@@ -831,6 +1896,7 @@
     const vibe = card.querySelector(".st-vinyl-vibe")?.textContent || card.dataset.vibe || "🎹 Lo-Fi и винил";
     const lyric = card.dataset.lyric || "";
     const sound = resolveCardSound(card);
+    const scUrl = card.dataset.scUrl || "";
 
     const key = makeFavKey(title, artist);
     const idx = s.favorites.findIndex(f => makeFavKey(f.title, f.artist) === key);
@@ -838,11 +1904,11 @@
     if (idx >= 0) {
       s.favorites.splice(idx, 1);
     } else {
-      s.favorites.unshift({ title, artist, vibe, lyric, sound });
+      s.favorites.unshift({ title, artist, vibe, lyric, sound, scUrl });
     }
 
-    const ctx = window.SillyTavern?.getContext?.();
-    ctx?.saveSettingsDebounced?.();
+    saveSettings();
+    reconcileActiveAudioCard();
     syncCardVisualState();
     renderFavoritesShelf();
   }
@@ -862,10 +1928,11 @@
       if (m.index > lastIdx) {
         frag.appendChild(document.createTextNode(str.slice(lastIdx, m.index)));
       }
-      const [, title, artist, vibe, lyric] = m;
+      const [, title, artist, vibe, fourth] = m;
+      const { lyric, scUrl } = splitLyricAndScUrl(fourth);
       const detectedSound = detectSoundMode(cleanTagField(vibe), `${cleanTagField(title)} ${cleanTagField(lyric || "")}`);
       const tpl = document.createElement("template");
-      tpl.innerHTML = buildVinylHtml(title, artist, vibe, lyric, detectedSound);
+      tpl.innerHTML = buildVinylHtml(title, artist, vibe, lyric, detectedSound, scUrl);
       frag.appendChild(tpl.content);
       lastIdx = m.index + m[0].length;
     }
@@ -880,9 +1947,36 @@
     VINYL_REGEX.lastIndex = 0;
     const m = VINYL_REGEX.exec(str);
     if (!m) return null;
-    const [, title, artist, vibe, lyric] = m;
+    const [, title, artist, vibe, fourth] = m;
+    const { lyric, scUrl } = splitLyricAndScUrl(fourth);
     const detectedSound = detectSoundMode(cleanTagField(vibe), `${cleanTagField(title)} ${cleanTagField(lyric || "")}`);
-    return { title, artist, vibe, lyric: lyric || "", sound: detectedSound };
+    return { title, artist, vibe, lyric: lyric || "", sound: detectedSound, scUrl: scUrl || "" };
+  }
+
+  // Безопасное скрытие сырого тега [vinyl: ...], если карточка смонтирована снаружи .mes_text
+  function stripRawVinylTagsSafely(rootEl) {
+    if (!rootEl) return;
+    const leaves = Array.from(rootEl.querySelectorAll("p, span, em, i, strong, b, li, blockquote"));
+    for (const leaf of leaves) {
+      if (leaf.closest(".st-vinyl-card, .st-vinyl-auto-mount, .TH-render, [class*='TH-'], [id^='TH-']")) continue;
+      if (leaf.matches?.(UNSAFE_SUBTREE_SELECTOR) || leaf.querySelector?.(UNSAFE_SUBTREE_SELECTOR)) continue;
+      const hasChildMatch = Array.from(leaf.children).some((ch) => {
+        VINYL_REGEX.lastIndex = 0;
+        return VINYL_REGEX.test(ch.textContent || "");
+      });
+      if (hasChildMatch) continue;
+      const txt = leaf.textContent || "";
+      VINYL_REGEX.lastIndex = 0;
+      if (!VINYL_REGEX.test(txt)) continue;
+      VINYL_REGEX.lastIndex = 0;
+      const stripped = txt.replace(VINYL_REGEX, "").trim();
+      if (!stripped) {
+        leaf.style.display = "none";
+      } else {
+        VINYL_REGEX.lastIndex = 0;
+        leaf.innerHTML = (leaf.innerHTML || "").replace(VINYL_REGEX, "");
+      }
+    }
   }
 
   // Безопасная замена тега [vinyl: ...] без перезаписи .mes_text.innerHTML (не перезагружает iframe TavernHelper)
@@ -891,7 +1985,6 @@
     const fullText = el.textContent || "";
     if (!/\[vinyl:/i.test(fullText)) return false;
 
-    // 1. Точечная замена только текстовых узлов (соседние iframe, скрипты и спойлеры вообще не затрагиваются)
     const textNodes = [];
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
@@ -916,7 +2009,6 @@
     }
     if (replacedAny) return true;
 
-    // 2. Резервный путь: если Markdown разбил тег курсивом (<em>) внутри отдельного безопасного абзаца без iframe/TH
     const candidates = el.id === "st_vinyl_preview"
       ? [el]
       : Array.from(el.querySelectorAll("p, li, blockquote, div, span"));
@@ -930,7 +2022,6 @@
       VINYL_REGEX.lastIndex = 0;
       if (!VINYL_REGEX.test(cText)) continue;
 
-      // Берём только самый глубокий контейнер с тегом, чтобы не трогать внешние обёртки
       const hasDeeperMatch = Array.from(cand.querySelectorAll("p, li, blockquote, div")).some((child) => {
         VINYL_REGEX.lastIndex = 0;
         return VINYL_REGEX.test(child.textContent || "");
@@ -941,9 +2032,10 @@
       VINYL_REGEX.lastIndex = 0;
       if (VINYL_REGEX.test(cHtml)) {
         VINYL_REGEX.lastIndex = 0;
-        cand.innerHTML = cHtml.replace(VINYL_REGEX, (_, title, artist, vibe, lyric) => {
+        cand.innerHTML = cHtml.replace(VINYL_REGEX, (_, title, artist, vibe, fourth) => {
+          const { lyric, scUrl } = splitLyricAndScUrl(fourth);
           const detectedSound = detectSoundMode(cleanTagField(vibe), `${cleanTagField(title)} ${cleanTagField(lyric || "")}`);
-          return buildVinylHtml(title, artist, vibe, lyric, detectedSound);
+          return buildVinylHtml(title, artist, vibe, lyric, detectedSound, scUrl);
         });
         return true;
       }
@@ -1002,16 +2094,24 @@
     try {
       const streaming = isDomStreamingNow();
       const allMessages = Array.from(document.querySelectorAll("#chat .mes"));
+      let anyChanged = false;
 
       allMessages.forEach((mes, idx) => {
         const mesText = mes.querySelector(".mes_text");
         if (!mesText) return;
 
         const isLastMessage = idx === allMessages.length - 1;
+        const fastSig = `${mes.getAttribute("mesid") || idx}:${mes.getAttribute("swipeid") || ""}:${mesText.childNodes.length}:${(mesText.textContent || "").length}:${settings.autoWidget}`;
+
+        if (!streaming && !isLastMessage && mes.dataset.vinylScanSig === fastSig) {
+          return;
+        }
 
         if (renderVinylInElement(mesText) || mesText.querySelector(".st-vinyl-card")) {
           const autoMount = mes.querySelector(".st-vinyl-auto-mount");
           if (autoMount) autoMount.remove();
+          if (!streaming) mes.dataset.vinylScanSig = `${mes.getAttribute("mesid") || idx}:${mes.getAttribute("swipeid") || ""}:${mesText.childNodes.length}:${(mesText.textContent || "").length}:${settings.autoWidget}`;
+          anyChanged = true;
           return;
         }
 
@@ -1028,27 +2128,37 @@
           return;
         }
 
-        // Если тег [vinyl: ...] соседствовал напрямую с iframe без обёртки <p>, рендерим его безопасно снаружи .mes_text
         const fallbackTagTrack = extractInlineVinylData(rawText);
+        if (fallbackTagTrack) {
+          stripRawVinylTagsSafely(mesText);
+        }
 
         const isUser = mes.getAttribute("is_user") === "true";
         const isSystem = mes.getAttribute("is_system") === "true";
-        if (!fallbackTagTrack && (isUser || isSystem)) return;
+        if (!fallbackTagTrack && (isUser || isSystem)) {
+          if (!streaming) mes.dataset.vinylScanSig = fastSig;
+          return;
+        }
 
         let mount = mes.querySelector(".st-vinyl-auto-mount");
         if (!fallbackTagTrack && settings.autoWidget === false) {
           if (mount) mount.remove();
+          if (!streaming) mes.dataset.vinylScanSig = fastSig;
           return;
         }
 
         if (!fallbackTagTrack && rawText.length < 15) {
           if (mount) mount.remove();
+          if (!streaming) mes.dataset.vinylScanSig = fastSig;
           return;
         }
 
         const swipeId = mes.getAttribute("swipeid") || "";
         const stateKey = `${rawText.length}:${hashText(rawText)}:${swipeId}`;
-        if (mount && mount.dataset.stateKey === stateKey) return;
+        if (mount && mount.dataset.stateKey === stateKey) {
+          if (!streaming) mes.dataset.vinylScanSig = fastSig;
+          return;
+        }
 
         const trackData = fallbackTagTrack || pickAutoTrack(rawText);
         if (!mount) {
@@ -1057,10 +2167,19 @@
           mesText.insertAdjacentElement("afterend", mount);
         }
         mount.dataset.stateKey = stateKey;
-        mount.innerHTML = buildVinylHtml(trackData.title, trackData.artist, trackData.vibe, trackData.lyric, trackData.sound);
+        mount.innerHTML = buildVinylHtml(trackData.title, trackData.artist, trackData.vibe, trackData.lyric, trackData.sound, trackData.scUrl || "");
+        if (!streaming) {
+          mes.dataset.vinylScanSig = `${mes.getAttribute("mesid") || idx}:${swipeId}:${mesText.childNodes.length}:${(mesText.textContent || "").length}:${settings.autoWidget}`;
+        }
+        anyChanged = true;
       });
 
+      reconcileActiveAudioCard();
       syncCardVisualState();
+      if (anyChanged) {
+        scheduleRefreshMarquees();
+        void hydrateVisibleCardsArtwork();
+      }
     } finally {
       isScanning = false;
     }
@@ -1069,7 +2188,7 @@
   document.addEventListener("pointerdown", (e) => {
     const targetEl = getEventElement(e);
     if (!targetEl) return;
-    if (targetEl.closest(".st-vinyl-power-btn")) return;
+    if (targetEl.closest(".st-vinyl-power-btn, .st-vinyl-link-btn, .st-vinyl-mini-btn, .st-vinyl-fav-btn")) return;
     if (targetEl.closest(".st-vinyl-card")) {
       unlockAudioEngine();
     }
@@ -1078,30 +2197,33 @@
   document.addEventListener("touchend", (e) => {
     const targetEl = getEventElement(e);
     if (!targetEl) return;
-    if (targetEl.closest(".st-vinyl-power-btn")) return;
+    if (targetEl.closest(".st-vinyl-power-btn, .st-vinyl-link-btn, .st-vinyl-mini-btn, .st-vinyl-fav-btn")) return;
     if (targetEl.closest(".st-vinyl-card")) {
       unlockAudioEngine();
     }
   }, { passive: true });
 
-  // Обработка кликов по кнопке выключения, котику, избранному, сворачиванию, вайбу и пластинке
+  // Обработка кликов по SoundCloud ☁, котику, избранному, сворачиванию, вайбу и пластинке
   document.addEventListener("click", (e) => {
     const targetEl = getEventElement(e);
     const card = targetEl?.closest?.(".st-vinyl-card");
     if (!card) return;
 
-    // 0. Кнопка выключения / включения расширения (⏻) на карточке
     const powerBtn = targetEl.closest(".st-vinyl-power-btn");
     if (powerBtn) {
       e.stopPropagation();
       const sNow = getSettings();
-      const isCurrentlyOn = sNow.pluginEnabled !== false;
-      const inChat = Boolean(card.closest("#chat"));
-      setPluginEnabled(inChat ? false : !isCurrentlyOn, true);
+      setPluginEnabled(sNow.pluginEnabled === false, true);
       return;
     }
 
-    // 1. Погладить котика на деке -> мурчание и сердечко
+    const linkBtn = targetEl.closest(".st-vinyl-link-btn");
+    if (linkBtn) {
+      e.stopPropagation();
+      openSoundCloudLinkForCard(card);
+      return;
+    }
+
     const catEl = targetEl.closest(".st-vinyl-cat");
     if (catEl) {
       e.stopPropagation();
@@ -1112,7 +2234,6 @@
       return;
     }
 
-    // 2. Кнопка «В избранное» (♡ / ♥)
     const favBtn = targetEl.closest(".st-vinyl-fav-btn");
     if (favBtn) {
       e.stopPropagation();
@@ -1120,18 +2241,17 @@
       return;
     }
 
-    // 3. Кнопка сворачивания/разворачивания карточки (– / +)
     const miniBtn = targetEl.closest(".st-vinyl-mini-btn");
     if (miniBtn) {
       e.stopPropagation();
       const compact = card.classList.toggle("is-compact");
       miniBtn.textContent = compact ? "+" : "–";
+      updateCardMarquee(card);
       return;
     }
 
     const s = getSettings();
 
-    // 4. Плашка вайба справа сверху — переключает звук И визуальный эффект карточки по кругу
     const vibeBadge = targetEl.closest(".st-vinyl-vibe");
     if (vibeBadge) {
       e.stopPropagation();
@@ -1142,28 +2262,32 @@
       card.dataset.manualSound = nextSound;
       vibeBadge.textContent = SOUND_NAMES[nextSound];
       card.classList.add("is-playing");
-      if (!s.sound) s.sound = true;
-      startVinylSound(nextSound, card);
+      if (!s.sound) {
+        s.sound = true;
+        const soundChk = document.getElementById("st_vinyl_sound");
+        if (soundChk) soundChk.checked = true;
+        saveSettings();
+      }
+      updateCardAmbientLayer(nextSound, card);
       return;
     }
 
     const soundToPlay = resolveCardSound(card);
 
-    // 5. Первый клик по пластинке запускает звук
     if (activeAudioCard !== card) {
       if (!s.sound) {
         s.sound = true;
         const soundChk = document.getElementById("st_vinyl_sound");
         if (soundChk) soundChk.checked = true;
+        saveSettings();
       }
       card.classList.remove("is-stopping");
       card.classList.add("is-playing");
-      startVinylSound(soundToPlay, card);
+      void startVinylSound(soundToPlay, card);
       return;
     }
 
-    // 6. Повторный клик плавно замедляет моторчик и ставит на паузу
-    card.classList.remove("is-playing", "is-audio-on");
+    card.classList.remove("is-playing", "is-audio-on", "is-loading");
     stopVinylSound(true);
   });
 
@@ -1189,15 +2313,51 @@
     menu.appendChild(item);
   }
 
+  function syncSettingsPanelControls() {
+    const s = getSettings();
+    const setChk = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = Boolean(val);
+    };
+    const setSel = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && val !== undefined) el.value = val;
+    };
+
+    setChk("st_vinyl_sound", s.sound);
+    setChk("st_vinyl_ambient_mix", s.ambientWithMusic !== false);
+    setChk("st_vinyl_artwork", s.showArtwork !== false);
+    setChk("st_vinyl_autospin", s.autoSpin);
+    setChk("st_vinyl_mascot", s.cozyMascot !== false);
+    setChk("st_vinyl_compact", s.compactMode);
+    setChk("st_vinyl_enabled", s.enabled);
+    setSel("st_vinyl_music_source", s.musicSource || "hybrid");
+    setSel("st_vinyl_sound_mode", s.soundMode || "auto");
+    setSel("st_vinyl_theme", s.theme || "glass");
+
+    const vol = typeof s.quietVolume === "number" ? s.quietVolume : 0.35;
+    const volInput = document.getElementById("st_vinyl_volume");
+    if (volInput) volInput.value = String(vol);
+    const volLbl = document.getElementById("st_vinyl_vol_label");
+    if (volLbl) volLbl.textContent = `${Math.round(vol * 100)}%`;
+
+    syncPowerControlsUi();
+  }
+
   // Панель настроек в меню Extensions
   function mountSettingsUi() {
     const container = document.getElementById("extensions_settings2") || document.getElementById("extensions_settings");
-    if (!container || document.getElementById("st-vinyl-settings")) return;
+    if (!container) return;
+    if (document.getElementById("st-vinyl-settings")) {
+      syncSettingsPanelControls();
+      return;
+    }
 
     const s = getSettings();
     const isOff = s.pluginEnabled === false;
     const previewMode = s.soundMode && s.soundMode !== "auto" && SOUND_NAMES[s.soundMode] ? s.soundMode : "rain";
     const previewVibe = SOUND_NAMES[previewMode] || "🌧️ Шум дождя";
+    const volInit = typeof s.quietVolume === "number" ? s.quietVolume : 0.35;
 
     const html = `
       <div id="st-vinyl-settings" class="inline-drawer">
@@ -1211,13 +2371,24 @@
             <span id="st_vinyl_master_label">${isOff ? "Расширение выключено — нажмите, чтобы включить" : "Расширение включено (нажмите, чтобы выключить)"}</span>
           </button>
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_sound" ${s.sound ? "checked" : ""}><span>Включить звук при клике</span></label>
+          <label class="checkbox_label"><input type="checkbox" id="st_vinyl_ambient_mix" ${s.ambientWithMusic !== false ? "checked" : ""}><span>🌧️ Фоновый шум сцены поверх песни (дождь / костёр / винил)</span></label>
+          <label class="checkbox_label"><input type="checkbox" id="st_vinyl_artwork" ${s.showArtwork !== false ? "checked" : ""}><span>🖼️ Обложка трека на яблоке пластинки</span></label>
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_autospin" ${s.autoSpin ? "checked" : ""}><span>Крутить пластинку сразу</span></label>
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_mascot" ${s.cozyMascot !== false ? "checked" : ""}><span>🐾 Котик и чашка с паром на деке</span></label>
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_compact" ${s.compactMode ? "checked" : ""}><span>Компактный режим (мини-плеер)</span></label>
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_enabled" ${s.enabled ? "checked" : ""}><span>Авто-промпт для бота (необязательно)</span></label>
           <div style="margin-top:8px;">
-            <label for="st_vinyl_volume">Громкость звука: <span id="st_vinyl_vol_label">${Math.round((typeof s.quietVolume === "number" ? s.quietVolume : 0.3) * 100)}%</span></label>
-            <input type="range" id="st_vinyl_volume" min="0.05" max="1" step="0.05" value="${typeof s.quietVolume === "number" ? s.quietVolume : 0.3}" style="width:100%;">
+            <label for="st_vinyl_music_source">Источник музыки:</label>
+            <select id="st_vinyl_music_source" class="text_pole">
+              <option value="hybrid" ${s.musicSource === "hybrid" ? "selected" : ""}>☁️ SoundCloud + Авто-превью (рекомендуется)</option>
+              <option value="soundcloud" ${s.musicSource === "soundcloud" ? "selected" : ""}>☁️ Только SoundCloud (полные треки)</option>
+              <option value="itunes" ${s.musicSource === "itunes" ? "selected" : ""}>🎵 Студийное превью трека (без прокси и VPN)</option>
+              <option value="synth" ${s.musicSource === "synth" ? "selected" : ""}>🎹 Только уютные звуки атмосферы (без песен)</option>
+            </select>
+          </div>
+          <div style="margin-top:8px;">
+            <label for="st_vinyl_volume">Громкость звука: <span id="st_vinyl_vol_label">${Math.round(volInit * 100)}%</span></label>
+            <input type="range" id="st_vinyl_volume" min="0.05" max="1" step="0.05" value="${volInit}" style="width:100%;">
           </div>
           <div style="margin-top:8px;">
             <label for="st_vinyl_sound_mode">Атмосферный звук и эффект:</label>
@@ -1257,10 +2428,11 @@
     renderVinylInElement(document.getElementById("st_vinyl_preview"));
     renderFavoritesShelf();
     syncCardVisualState();
+    scheduleRefreshMarquees();
+    void hydrateVisibleCardsArtwork();
 
     const save = () => {
-      const ctx = window.SillyTavern?.getContext?.();
-      ctx?.saveSettingsDebounced?.();
+      saveSettings();
       applyTheme();
       updatePrompt();
     };
@@ -1268,43 +2440,99 @@
     document.getElementById("st_vinyl_master_toggle")?.addEventListener("click", () => {
       setPluginEnabled(getSettings().pluginEnabled === false, true);
     });
-    document.getElementById("st_vinyl_enabled")?.addEventListener("change", (e) => { s.enabled = e.target.checked; save(); });
-    document.getElementById("st_vinyl_sound")?.addEventListener("change", (e) => { s.sound = e.target.checked; if (!s.sound) stopVinylSound(false); save(); });
-    document.getElementById("st_vinyl_autospin")?.addEventListener("change", (e) => { s.autoSpin = e.target.checked; save(); });
-    document.getElementById("st_vinyl_mascot")?.addEventListener("change", (e) => { s.cozyMascot = e.target.checked; save(); });
-    document.getElementById("st_vinyl_compact")?.addEventListener("change", (e) => {
-      s.compactMode = e.target.checked;
-      document.querySelectorAll(".st-vinyl-card").forEach((c) => {
-        c.classList.toggle("is-compact", s.compactMode);
-        const btn = c.querySelector(".st-vinyl-mini-btn");
-        if (btn) btn.textContent = s.compactMode ? "+" : "–";
-      });
+    document.getElementById("st_vinyl_enabled")?.addEventListener("change", (e) => {
+      getSettings().enabled = e.target.checked;
       save();
     });
+    document.getElementById("st_vinyl_sound")?.addEventListener("change", (e) => {
+      const cur = getSettings();
+      cur.sound = e.target.checked;
+      if (!cur.sound) stopVinylSound(false);
+      save();
+    });
+    document.getElementById("st_vinyl_ambient_mix")?.addEventListener("change", (e) => {
+      const cur = getSettings();
+      cur.ambientWithMusic = e.target.checked;
+      save();
+      if (activeAudioCard && stopTrackFn) {
+        if (cur.ambientWithMusic) {
+          startAmbientSynth(resolveCardSound(activeAudioCard), { layeredUnderMusic: true, withNeedleDrop: false });
+        } else {
+          stopAmbientOnly();
+        }
+      }
+    });
+    document.getElementById("st_vinyl_artwork")?.addEventListener("change", (e) => {
+      const cur = getSettings();
+      cur.showArtwork = e.target.checked;
+      save();
+      if (cur.showArtwork) void hydrateVisibleCardsArtwork();
+    });
+    document.getElementById("st_vinyl_autospin")?.addEventListener("change", (e) => {
+      const cur = getSettings();
+      cur.autoSpin = e.target.checked;
+      document.querySelectorAll(".st-vinyl-card").forEach((c) => {
+        if (c !== activeAudioCard) {
+          c.classList.toggle("is-playing", cur.autoSpin);
+        }
+      });
+      syncCardVisualState();
+      save();
+    });
+    document.getElementById("st_vinyl_mascot")?.addEventListener("change", (e) => {
+      getSettings().cozyMascot = e.target.checked;
+      save();
+    });
+    document.getElementById("st_vinyl_compact")?.addEventListener("change", (e) => {
+      const cur = getSettings();
+      cur.compactMode = e.target.checked;
+      document.querySelectorAll(".st-vinyl-card").forEach((c) => {
+        c.classList.toggle("is-compact", cur.compactMode);
+        const btn = c.querySelector(".st-vinyl-mini-btn");
+        if (btn) btn.textContent = cur.compactMode ? "+" : "–";
+      });
+      scheduleRefreshMarquees();
+      save();
+    });
+    document.getElementById("st_vinyl_music_source")?.addEventListener("change", (e) => {
+      const cur = getSettings();
+      cur.musicSource = MUSIC_SOURCES.includes(e.target.value) ? e.target.value : "hybrid";
+      save();
+      if (cur.musicSource !== "synth") void hydrateVisibleCardsArtwork();
+      if (activeAudioCard) {
+        const card = activeAudioCard;
+        void startVinylSound(resolveCardSound(card), card);
+      }
+    });
     document.getElementById("st_vinyl_volume")?.addEventListener("input", (e) => {
+      const cur = getSettings();
       const val = parseFloat(e.target.value);
-      s.quietVolume = isNaN(val) ? 0.3 : val;
+      cur.quietVolume = isNaN(val) ? 0.35 : val;
       const lbl = document.getElementById("st_vinyl_vol_label");
-      if (lbl) lbl.textContent = `${Math.round(s.quietVolume * 100)}%`;
-      if (currentMasterGain) currentMasterGain.gain.value = getMasterVolume();
+      if (lbl) lbl.textContent = `${Math.round(cur.quietVolume * 100)}%`;
+      updateLiveVolumes();
       save();
     });
     document.getElementById("st_vinyl_sound_mode")?.addEventListener("change", (e) => {
-      s.soundMode = e.target.value;
+      const cur = getSettings();
+      cur.soundMode = e.target.value;
       save();
       const previewCard = document.querySelector("#st_vinyl_preview .st-vinyl-card");
-      if (previewCard && s.soundMode !== "auto" && SOUND_NAMES[s.soundMode]) {
+      if (previewCard && cur.soundMode !== "auto" && SOUND_NAMES[cur.soundMode]) {
         delete previewCard.dataset.manualSound;
-        previewCard.dataset.sound = s.soundMode;
+        previewCard.dataset.sound = cur.soundMode;
         const badge = previewCard.querySelector(".st-vinyl-vibe");
-        if (badge) badge.textContent = SOUND_NAMES[s.soundMode];
+        if (badge) badge.textContent = SOUND_NAMES[cur.soundMode];
       }
-      if (activeAudioCard && s.soundMode !== "auto") {
-        activeAudioCard.dataset.sound = s.soundMode;
-        startVinylSound(s.soundMode, activeAudioCard);
+      if (activeAudioCard && cur.soundMode !== "auto") {
+        activeAudioCard.dataset.sound = cur.soundMode;
+        updateCardAmbientLayer(cur.soundMode, activeAudioCard);
       }
     });
-    document.getElementById("st_vinyl_theme")?.addEventListener("change", (e) => { s.theme = e.target.value; save(); });
+    document.getElementById("st_vinyl_theme")?.addEventListener("change", (e) => {
+      getSettings().theme = e.target.value;
+      save();
+    });
   }
 
   let hooksRegistered = false;
@@ -1320,7 +2548,6 @@
     const triggerScan = () => {
       setTimeout(scanChat, 80);
       setTimeout(scanChat, 450);
-      setTimeout(scanChat, 1200);
     };
 
     const eventsToWatch = [
@@ -1333,7 +2560,6 @@
       "MESSAGE_EDITED",
       "MESSAGE_SWIPED",
       "IMPERSONATE_READY",
-      "CHAT_CHANGED",
       "MORE_MESSAGES_LOADED"
     ];
 
@@ -1342,9 +2568,32 @@
         es.on(et[name], triggerScan);
       }
     });
+
+    if (et.CHAT_CHANGED) {
+      es.on(et.CHAT_CHANGED, () => {
+        if (activeCardIdentity?.inChat) {
+          stopVinylSound(false);
+        }
+        triggerScan();
+      });
+    }
+
+    ["APP_READY", "EXTENSION_SETTINGS_LOADED"].forEach((name) => {
+      if (et[name]) {
+        es.on(et[name], () => {
+          applyTheme();
+          updatePrompt();
+          mountSettingsUi();
+          mountWandMenuButton();
+          renderFavoritesShelf();
+          triggerScan();
+        });
+      }
+    });
   }
 
   let mutationTimer = null;
+  let resizeBound = false;
 
   function initVinylExtension() {
     applyTheme();
@@ -1353,6 +2602,11 @@
     mountWandMenuButton();
     registerTavernEvents();
     scanChat();
+
+    if (!resizeBound) {
+      resizeBound = true;
+      window.addEventListener("resize", scheduleRefreshMarquees, { passive: true });
+    }
 
     const chat = document.getElementById("chat");
     if (chat && !chat.dataset.vinylObserved) {
@@ -1365,7 +2619,7 @@
         });
         if (!externalChange) return;
         if (mutationTimer) clearTimeout(mutationTimer);
-        mutationTimer = setTimeout(scanChat, 220);
+        mutationTimer = setTimeout(scanChat, 200);
       }).observe(chat, { childList: true, subtree: true, characterData: true });
     }
   }
@@ -1375,7 +2629,12 @@
   } else {
     initVinylExtension();
   }
-  setTimeout(initVinylExtension, 800);
+  setTimeout(initVinylExtension, 900);
   setTimeout(initVinylExtension, 2500);
-  setInterval(scanChat, 1500);
+
+  // Нативная совместимость с TauriTavern
+  const ttReady = window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__;
+  if (ttReady && typeof ttReady.then === "function") {
+    ttReady.then(() => setTimeout(initVinylExtension, 120)).catch(() => {});
+  }
 })();
