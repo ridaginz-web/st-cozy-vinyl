@@ -348,11 +348,39 @@ MUSIC SELECTION RULES:
     });
   }
 
+  function refreshPromptStatus(ctx = window.SillyTavern?.getContext?.()) {
+    const status = document.getElementById("st_vinyl_prompt_status");
+    if (!status) return;
+    const { enabled, pluginEnabled } = getSettings();
+    if (pluginEnabled === false || !enabled) {
+      status.textContent = "Промпт выключен в настройках";
+      status.dataset.state = "off";
+      return;
+    }
+    if (!ctx?.setExtensionPrompt) {
+      status.textContent = "TauriTavern не предоставил API для внедрения промпта";
+      status.dataset.state = "error";
+      return;
+    }
+    const registered = ctx.extensionPrompts?.[PROMPT_KEY];
+    if (registered?.value) {
+      status.textContent = "Промпт зарегистрирован в SillyTavern";
+      status.dataset.state = "ok";
+    } else {
+      status.textContent = "API доступен, но регистрация промпта не подтверждена";
+      status.dataset.state = "error";
+    }
+  }
+
   function updatePrompt() {
     const ctx = window.SillyTavern?.getContext?.();
-    if (!ctx?.setExtensionPrompt) return;
     const { enabled, pluginEnabled } = getSettings();
+    if (!ctx?.setExtensionPrompt) {
+      refreshPromptStatus(ctx);
+      return;
+    }
     ctx.setExtensionPrompt(PROMPT_KEY, pluginEnabled !== false && enabled ? DEFAULT_PROMPT : "", 0, 0);
+    refreshPromptStatus(ctx);
   }
 
   function detectSoundMode(vibeText = "", extraText = "") {
@@ -2249,6 +2277,7 @@ MUSIC SELECTION RULES:
     setChk("st_vinyl_mascot", s.cozyMascot !== false);
     setChk("st_vinyl_compact", s.compactMode);
     setChk("st_vinyl_enabled", s.enabled);
+    refreshPromptStatus();
     setSel("st_vinyl_music_source", s.musicSource || "hybrid");
     setSel("st_vinyl_sound_mode", s.soundMode || "auto");
     setSel("st_vinyl_theme", s.theme || "glass");
@@ -2294,6 +2323,7 @@ MUSIC SELECTION RULES:
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_mascot" ${s.cozyMascot !== false ? "checked" : ""}><span>🐾 Котик и чашка с паром на деке</span></label>
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_compact" ${s.compactMode ? "checked" : ""}><span>Компактный режим (мини-плеер)</span></label>
           <label class="checkbox_label"><input type="checkbox" id="st_vinyl_enabled" ${s.enabled ? "checked" : ""}><span>Авто-промпт для бота (необязательно)</span></label>
+          <div id="st_vinyl_prompt_status" style="font-size:0.85em;opacity:0.75;margin:4px 0 8px 24px;">Проверка промпта…</div>
           <div style="margin-top:8px;">
             <label for="st_vinyl_music_source">Источник музыки:</label>
             <select id="st_vinyl_music_source" class="text_pole">
