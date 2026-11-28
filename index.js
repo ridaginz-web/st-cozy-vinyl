@@ -379,6 +379,8 @@ import {
   let playbackToken = 0;
   let iosUnlockAudioEl = null;
   let trackAudioEl = null;
+  let audioResumeNeedsGesture = false;
+  let foregroundResumeTimer = null;
 
   const SILENT_WAV_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
@@ -1487,6 +1489,67 @@ import {
     await tryPreviewFallback();
   }
 
+  function resumeAudioAfterForeground() {
+    if (document.hidden || !activeAudioCard || getSettings().pluginEnabled === false || !getSettings().sound) return;
+
+    if (foregroundResumeTimer) clearTimeout(foregroundResumeTimer);
+    foregroundResumeTimer = setTimeout(async () => {
+      foregroundResumeTimer = null;
+      if (document.hidden || !activeAudioCard) return;
+
+      let resumeFailed = false;
+
+      if (audioCtx && (audioCtx.state === "suspended" || audioCtx.state === "interrupted")) {
+        try {
+          await audioCtx.resume();
+        } catch {
+          resumeFailed = true;
+        }
+      }
+
+      if (trackAudioEl && trackAudioEl.src && trackAudioEl.src !== SILENT_WAV_URI && trackAudioEl.paused) {
+        try {
+          await trackAudioEl.play();
+        } catch {
+          resumeFailed = true;
+        }
+      }
+
+      if (scWidget && typeof scWidget.isPaused === "function") {
+        try {
+          scWidget.isPaused((paused) => {
+            if (document.hidden || !activeAudioCard) return;
+            if (paused) {
+              try {
+                const result = scWidget.play();
+                if (result && typeof result.catch === "function") {
+                  result.catch(() => {
+                    audioResumeNeedsGesture = true;
+                  });
+                }
+              } catch {
+                audioResumeNeedsGesture = true;
+              }
+            }
+          });
+        } catch {
+          resumeFailed = true;
+        }
+      }
+
+      audioResumeNeedsGesture = resumeFailed;
+      if (resumeFailed && window.toastr?.info) {
+        window.toastr.info("iOS приостановила звук. Нажми на пластинку, чтобы возобновить воспроизведение.");
+      }
+    }, 180);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) resumeAudioAfterForeground();
+  });
+  window.addEventListener("pageshow", resumeAudioAfterForeground);
+  window.addEventListener("focus", resumeAudioAfterForeground);
+
   function setPluginEnabled(nextState, notify = false) {
     const s = getSettings();
     s.pluginEnabled = Boolean(nextState);
@@ -2024,6 +2087,14 @@ import {
         if (soundChk) soundChk.checked = true;
         saveSettings();
       }
+      card.classList.remove("is-stopping");
+      card.classList.add("is-playing");
+      void startVinylSound(soundToPlay, card);
+      return;
+    }
+
+    if (audioResumeNeedsGesture) {
+      audioResumeNeedsGesture = false;
       card.classList.remove("is-stopping");
       card.classList.add("is-playing");
       void startVinylSound(soundToPlay, card);
