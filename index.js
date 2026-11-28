@@ -14,7 +14,10 @@ import {
   const EXT_VERSION = "1.1.2";
   const PROMPT_KEY = "cozy_vinyl_prompt";
   const META_CACHE_KEY = "st_cozy_vinyl_meta_v3";
-  const DEFAULT_PROMPT = `At the very end of every response, include a soundtrack widget matching the actual mood, atmosphere, emotional intensity, and context of the current scene. Use this exact format:\n[vinyl: Song Title | Artist | Emoji + Short Vibe | A short fitting lyric line or poetic description of the scene's atmosphere in Russian]\n\nMUSIC SELECTION RULES:\n- Choose a real song and the correct artist. Prioritize emotional and narrative fit over familiar or generic genre associations. Never invent song titles or artists.\n- Do not default to The Neighbourhood, Arctic Monkeys, Cigarettes After Sex, or the same narrow English-language indie/alternative sound. Avoid repeating the same artists or tracks in consecutive scenes.\n- Treat music from every language and country as a natural option: Russian, Japanese, Korean, English, and other languages. Do not assume the soundtrack must be English-language.\n- Explore a genuinely broad palette: J-pop, J-rock, Japanese alternative and city pop; K-pop and Korean R&B; Russian indie, post-punk, rock and pop; as well as R&B, dark pop, electronic, hip-hop, trip-hop, soul, jazz, punk, metal, classical, and soundtracks when they fit.\n- For Russian-language references, the palette may include artists such as Бонд с кнопкой (for example, «Кухни»), Дайте танк (!), Буерак, ssshhhiiittt!, Перемотка, Молчат Дома, Сироткин, and others. These are examples, not a mandatory list: choose any fitting artist, and do not keep returning to the same names.\n- For Japanese music, consider artists and bands across different styles, for example Aimer, YOASOBI, Kenshi Yonezu, Eve, RADWIMPS, King Gnu, Fujii Kaze, or Japanese city pop. These are references for variety, not a checklist; select a specific real song that fits the scene.\n- Korean music can include more than idol pop: consider Korean R&B, indie, alternative, hip-hop, and solo artists too. The Weeknd, for example, can fit some scenes, but do not use him as another automatic default.\n- Let the scene guide the choice: character, setting, era, cultural context, emotional subtext, pacing, and relationship dynamics all matter. A dark scene does not automatically mean Arctic Monkeys; a romantic scene does not automatically mean Cigarettes After Sex.\n- Vary languages, countries, eras, genres, energy, and artists across scenes. Do not choose a song just because its genre label matches one word in the scene.\n- When the user names an artist, song, language, genre, or musical reference, follow that direction closely.\n- Keep the selected song title and artist specific so the player can search for the correct track. The final atmosphere description must be in Russian.`;;
+  const DEFAULT_PROMPT = `At the very end of every response, include a soundtrack widget matching the actual mood, atmosphere, emotional intensity, and context of the current scene. Use this exact format:\n[vinyl: Song Title | Artist | Emoji + Short Vibe | A short fitting lyric line or poetic description of the scene's atmosphere in Russian]\n\nMUSIC SELECTION RULES:\n- Choose a real song and the correct artist. Prioritize emotional and narrative fit over familiar or generic genre associations. Never invent song titles or artists.\n- Do not default to The Neighbourhood, Arctic Monkeys, Cigarettes After Sex, or the same narrow English-language indie/alternative sound. Avoid repeating the same artists or tracks in consecutive scenes.\n- Treat music from every language and country as a natural option: Russian, Japanese, Korean, English, and other languages. Do not assume the soundtrack must be English-language.\n- Explore a genuinely broad palette: J-pop, J-rock, Japanese alternative and city pop; K-pop and Korean R&B; Russian indie, post-punk, rock and pop; as well as R&B, dark pop, electronic, hip-hop, trip-hop, soul, jazz, punk, metal, classical, and soundtracks when they fit.\n- For Russian-language references, the palette may include artists such as Бонд с кнопкой (for example, «Кухни»), Дайте танк (!), Буерак, ssshhhiiittt!, Перемотка, Молчат Дома, Сироткин, and others. These are examples, not a mandatory list: choose any fitting artist, and do not keep returning to the same names.\n- For Japanese music, consider artists and bands across different styles, for example Aimer, YOASOBI, Kenshi Yonezu, Eve, RADWIMPS, King Gnu, Fujii Kaze, or Japanese city pop. These are references for variety, not a checklist; select a specific real song that fits the scene.\n- Korean music can include more than idol pop: consider Korean R&B, indie, alternative, hip-hop, and solo artists too. The Weeknd, for example, can fit some scenes, but do not use him as another automatic default.\n- Let the scene guide the choice: character, setting, era, cultural context, emotional subtext, pacing, and relationship dynamics all matter. A dark scene does not automatically mean Arctic Monkeys; a romantic scene does not automatically mean Cigarettes After Sex.\n- Vary languages, countries, eras, genres, energy, and artists across scenes. Do not choose a song just because its genre label matches one word in the scene.\n- When the user names an artist, song, language, genre, or musical reference, follow that direction closely.\n- Keep the selected song title and artist specific so the player can search for the correct track. The final atmosphere description must be in Russian.
+- Every reroll/swipe is a fresh attempt: choose the soundtrack again for the newly generated version, based on that version's scene and emotional details.
+- Never copy, preserve, or reuse the [vinyl: ...] choice from the previous swipe just because it appeared earlier in the conversation. Treat the previous swipe's soundtrack as unavailable for this new attempt.
+- If the current swipe has a different mood, setting, pacing, or emotional subtext, make a correspondingly different musical choice. Avoid repeating the immediately previous track and, when possible, its artist too.
 
   const MUSIC_SOURCES = ["hybrid", "soundcloud", "itunes", "synth"];
 
@@ -2360,9 +2363,18 @@ import {
 
     hooksRegistered = true;
 
-    const triggerScan = () => {
+    const triggerScan = (forceRefresh = false) => {
+      if (forceRefresh) {
+        // A swipe can replace the assistant text while leaving an old auto-mounted
+        // widget or scan signature behind. Clear those before reading the new swipe.
+        document.querySelectorAll("#chat .mes").forEach((mes) => {
+          delete mes.dataset.vinylScanSig;
+          mes.querySelector(".st-vinyl-auto-mount")?.remove();
+        });
+      }
       setTimeout(scanChat, 80);
       setTimeout(scanChat, 450);
+      if (forceRefresh) setTimeout(scanChat, 900);
     };
 
     const eventsToWatch = [
@@ -2373,7 +2385,6 @@ import {
       "MESSAGE_RECEIVED",
       "MESSAGE_UPDATED",
       "MESSAGE_EDITED",
-      "MESSAGE_SWIPED",
       "IMPERSONATE_READY",
       "MORE_MESSAGES_LOADED"
     ];
@@ -2383,6 +2394,10 @@ import {
         es.on(et[name], triggerScan);
       }
     });
+
+    if (et.MESSAGE_SWIPED) {
+      es.on(et.MESSAGE_SWIPED, () => triggerScan(true));
+    }
 
     if (et.CHAT_CHANGED) {
       es.on(et.CHAT_CHANGED, () => {
